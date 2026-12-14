@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from collections import Counter, defaultdict, deque
 from contextlib import suppress
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -16,8 +17,9 @@ import subprocess
 from threading import Thread
 
 import review
+import single_target
 
-REVISION = 22
+REVISION = 24
 SAMPLE_BATCHES = (4, 8, 16, 32)
 ENGINE = review.HERE.parent / "replay-engine"
 
@@ -58,7 +60,7 @@ def comparison_status(scores, unchanged):
                             for other in scores if other != leader) else "uncertain")
 
 
-def paired_estimates(source, legal, simulate):
+def paired_estimates(source, legal, simulate, minimum=0):
     """Advance one branch per yield, so priority changes and cancellation still work."""
     scores = {i: [] for i in legal}
     initial = {}
@@ -78,10 +80,77 @@ def paired_estimates(source, legal, simulate):
                 unchanged = False
             yield
         n = sample + 1
-        if n in SAMPLE_BATCHES:
+        if n in SAMPLE_BATCHES and n >= minimum:
             status = comparison_status(scores, unchanged)
             if status == "stable" or n == SAMPLE_BATCHES[-1]:
                 return status, scores
+
+
+def staged_estimates(source, legal, simulate, plan_for, score_target):
+    """Extend all shared branches to the same sample boundary without replaying old draws.
+
+    A revealed random menu has its own sampling origin. Its winner can never
+    retroactively improve the operation that rolled this particular menu.
+    """
+    draws, children = {}, {}
+
+    def parent(index, seed):
+        if (index, seed) not in draws:
+            draws[index, seed] = simulate(index, seed)
+        return draws[index, seed]
+
+    minimum = 0
+    while True:
+        status, scores = yield from paired_estimates(source, legal, parent, minimum)
+        if not scores:
+            return "failed", {}, {}
+        n = len(scores[legal[0]])
+        details = {}
+        extend = n
+        for index in legal:
+            plan = plan_for(index)
+            if plan is None:
+                continue
+            ai, target, labels, candidates, conditional = plan
+            child_source = f"{source}:target:{index}" if conditional else source
+
+            def play_card(card, seed):
+                if not conditional:
+                    result = parent(index, seed)
+                    if result is None or card == ai:
+                        return result
+                    # New samples may reveal a different menu. Stop forcing row
+                    # numbers across menus and rebuild the plan on the next pass.
+                    if plan_for(index) != plan:
+                        return None
+                key = index, card, seed, conditional
+                if key not in children:
+                    children[key] = score_target(index, card, seed, conditional)
+                return children[key]
+
+            state, values = yield from paired_estimates(child_source, candidates, play_card,
+                                                        0 if conditional else n)
+            if not conditional and plan_for(index) != plan:
+                extend = next(size for size in SAMPLE_BATCHES if size > n)
+                break
+            if not values:
+                return "failed", {}, {}
+            if not conditional and len(values[ai]) > n:
+                extend = len(values[ai])
+                break
+            margin = conservative_loss(values, target) if state == "uncertain" else None
+            detail = single_target.summarize(values, target, ai, labels, state, margin, conditional)
+            details[index] = detail
+            if not conditional and state == "stable":
+                scores[index] = values[detail["targets"][0]["action"]]
+        if extend == n:
+            if details and n > SAMPLE_BATCHES[0]:
+                status = comparison_status(scores, False)
+                if status == "uncertain" and n < SAMPLE_BATCHES[-1]:
+                    extend = next(size for size in SAMPLE_BATCHES if size > n)
+            if extend == n:
+                return status, scores, details
+        minimum = extend
 
 
 def consistent_gold_gain(deltas, samples):
@@ -142,10 +211,11 @@ class ReplayProcess:
         for line in stream:
             buffer.append(line.strip()[:300])
 
-    def request(self, file, actions, flags, fork=-1, seed=0):
+    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=()):
         if self.failed:
             raise RuntimeError("房间重放进程已停止")
-        command = dict(save=str(file), actions=actions, flags=flags & 0xFFFFFFFF, fork=fork, seed=seed)
+        command = dict(save=str(file), actions=actions, flags=flags & 0xFFFFFFFF, fork=fork, seed=seed,
+                       disabledMelted=disabled_melted)
         try:
             if self.process is None:
                 self._start()
@@ -275,6 +345,30 @@ def exact_public_match(frame, recorded, schema):
     return frame.payload[schema.GLOBAL_OFFSET:] == recorded.payload[schema.GLOBAL_OFFSET:]
 
 
+@dataclass(frozen=True)
+class ReplayStart:
+    path: Path
+    disabled_melted: tuple
+
+
+def disabled_melted_slots(initial, trace, schema, vocab):
+    """Read the transient status only from a certified pre-choice room entry."""
+    digest = getattr(initial, "relic_digest", None)
+    if not digest:
+        return ()
+    col = schema.RelicCol
+    mask = schema.RelicFlag.WAX | schema.RelicFlag.MELTED
+    floor = initial.gvals[schema.G.TOTAL_FLOOR]
+    entry = next((f for _, f, _ in trace if f.gvals[schema.G.TOTAL_FLOOR] == floor
+                  and f.kind == initial.kind and getattr(f, "relic_digest", None) == digest), None)
+    if entry is None:
+        return ()
+    return tuple(dict(pos=int(row[col.POS]), id=vocab.name("relic", int(row[col.RELIC_ID])))
+                 for row in entry.table(schema.Table.RELICS)
+                 if row[col.ZONE] == schema.ItemZone.OWNED and int(row[col.FLAGS]) & mask == mask
+                 and vocab.name("enum:RelicStatus", int(row[col.STATUS])) == "Disabled")
+
+
 class RoomReplay:
     def __init__(self, run, engine=None, desktop=False):
         self.directory = archive_for(run)
@@ -285,6 +379,7 @@ class RoomReplay:
         else:
             self.client = ReplayProcess(engine or ENGINE)
         self.ledger = None
+        self.deep_source = None
         self.check_cancelled = lambda: None
         self.floors = {}
         self.checkpoints = defaultdict(list)
@@ -299,7 +394,9 @@ class RoomReplay:
 
     def _native(self, backend, file, actions, fork=-1, seed=0):
         self.check_cancelled()
-        payload = self.client.request(file, actions, int(backend.engine.model.reset_flags), fork, seed)
+        start = file if isinstance(file, ReplayStart) else ReplayStart(file, ())
+        payload = self.client.request(start.path, actions, int(backend.engine.model.reset_flags), fork, seed,
+                                      start.disabled_melted)
         self.check_cancelled()
         if payload is None:
             return None
@@ -330,6 +427,13 @@ class RoomReplay:
             initial = self._native(backend, file, [])
             if initial is None:
                 continue
+            slots = disabled_melted_slots(initial, trace, s, backend.vocab())
+            if slots:
+                # Keep this evidence scoped to this job, including every counterfactual fork.
+                file = ReplayStart(file, slots)
+                initial = self._native(backend, file, [])
+                if initial is None:
+                    continue
             reached = self._follow_trace(backend, file, [], initial, trace, keys, target=target)
             if reached is not None and exact_public_match(reached[0], target, s):
                 return file, reached[1]
@@ -369,14 +473,12 @@ class RoomReplay:
 
         before, picked, labels, observed, context = pending
         s = backend.schema
-        if before.kind in (s.Kind.CARD_REWARD, s.Kind.BUNDLE):
-            legal = review.card_reward_options(before, s)
-        else:
-            verbs = {s.Verb.CHOOSE_OPTION, s.Verb.PICK_OFFER_CARD}
-            if before.kind == s.Kind.SHOP:
-                verbs.add(s.Verb.PROCEED)
-            legal = [i for i, row in enumerate(before.table(s.Table.ACTIONS)) if row[s.ActionCol.VERB] in verbs]
-        if len(legal) < 2 or picked not in legal:
+        legal = review.room_choice_actions(before, s)
+        if picked not in legal:
+            return []
+        if len(legal) < 2 and not any(
+                observed["serial"] < sn < serial and single_target.options(f, s)
+                for sn, f, _ in self._trace(backend, folder, entries, logs, observed["floor"])):
             return []
         observed["alternatives_blocked"] = True
         if not getattr(before, "relic_digest", None):
@@ -389,7 +491,9 @@ class RoomReplay:
             observed["replay_status"] = "选择前的遗物状态或局面未与录像对齐，备选未估值"
             return []
         file, prefix = location
-        actual = self._reach_recorded_result(backend, file, [*prefix, picked], following,
+        # The verified path skips abandoned previews. Never take the first click from the log.
+        actual_path = [*prefix, picked]
+        actual = self._reach_recorded_result(backend, file, actual_path, following,
                                              folder, entries, logs, observed, serial)
         if actual is None:
             observed["replay_status"] = "实选结果与录像不一致"
@@ -418,6 +522,26 @@ class RoomReplay:
             # Only identical peek calls within this frozen decision context can be reused.
             cache = {}
             continuations = defaultdict(set)
+            menus = {}
+            varied = set()
+            played_menu = None
+            if len(actual_path) > len(prefix) + 1:
+                prompt = self._native(backend, file, [*prefix, picked])
+                if prompt is None:
+                    observed["replay_status"] = "无法核实后续选择"
+                    return []
+                if single_target.options(prompt, s):
+                    played_menu = prompt
+            deep = self.deep_source == observed["id"]
+
+            def inspect_menu(index, frame, decision):
+                if index not in menus:
+                    menus[index] = (frame, decision)
+                else:
+                    first, ai = menus[index]
+                    if (decision != ai or (first is None) != (frame is None)
+                            or first is not None and not exact_public_match(frame, first, s)):
+                        varied.add(index)
 
             gold_deltas = defaultdict(list)
 
@@ -437,9 +561,47 @@ class RoomReplay:
                     rounds += 1
                     observed["replay_status"] = f"正在比较预计胜率 · 第 {rounds} 组"
                 return self._score_branch(backend, file, prefix, index, seed, following, key, serial,
-                                          expected, observed["model"], cache, record_result)
+                                          expected, observed["model"], cache, record_result, inspect_menu)
 
-            status, scores = yield from paired_estimates(observed["id"], legal, simulate)
+            plans = {}
+
+            def plan_for(index):
+                cache_key = index, index in varied
+                if cache_key in plans:
+                    return plans[cache_key]
+                menu, ai = menus.get(index, (None, None))
+                target = None
+                conditional = index in varied
+                if index == picked:
+                    if played_menu is None:
+                        return None
+                    target = actual_path[len(prefix) + 1]
+                    if menu is None or not exact_public_match(played_menu, menu, s):
+                        conditional = True
+                    menu = played_menu
+                elif conditional or menu is None:
+                    return None
+                targets = single_target.options(menu, s)
+                if conditional:
+                    payload = bytes(menu.payload)
+                    result = backend.evaluate(backend.decode(payload), payload, key, serial, index, True, expected)
+                    ai = single_target.policy(result, targets) if result.get("model") == observed["model"] else None
+                if ai not in targets or (index == picked and target not in targets):
+                    raise ValueError("无法核实单张选牌的实选或 AI 首选")
+                labels_by_card = single_target.labels(menu, targets, s, vocab, names)
+                candidates = targets if deep else [i for i in targets if i in (target, ai)]
+                plans[cache_key] = (ai, target, labels_by_card, candidates, conditional)
+                return plans[cache_key]
+
+            def score_target(index, card, seed, conditional):
+                size = len(plans[index, index in varied][3])
+                observed["replay_status"] = f"正在比较 {size} 个单张目标"
+                return self._score_branch(backend, file, [*prefix, index], card, seed, following,
+                                          key, serial, expected, observed["model"], cache,
+                                          completing_target=True, fork_at=None if conditional else len(prefix))
+
+            status, scores, details = yield from staged_estimates(
+                observed["id"], legal, simulate, plan_for, score_target)
             if status == "uncertain":
                 loss = conservative_loss(scores, picked)
                 if loss is not None:
@@ -455,13 +617,14 @@ class RoomReplay:
                     label = f"{label}（选项 {index + 1}）"
                 values = scores.get(index, [])
                 # Only identical complete trajectories may supply a single concrete follow-up.
-                if len(values) == SAMPLE_BATCHES[0] and len(continuations[index]) == 1:
+                if index not in details and len(values) == SAMPLE_BATCHES[0] and len(continuations[index]) == 1:
                     change = next(iter(continuations[index]))
                     if change:
                         label += " · 模拟" + change
-                choices.append(dict(label=label, win=fmean(values) if values else None,
+                choices.append(dict(label=label, action=index, win=fmean(values) if values else None,
                                     played=index == picked, replay_samples=len(values),
-                                    gold_gain=consistent_gold_gain(gold_deltas[index], len(values))))
+                                    gold_gain=consistent_gold_gain(gold_deltas[index], len(values)),
+                                    **details.get(index, {})))
             return sorted(choices, key=lambda item: item["win"] or 0, reverse=True)
         finally:
             backend.engine.games.pop(key, None)
@@ -499,13 +662,14 @@ class RoomReplay:
             return {"HEAL": "睡觉", "SMITH": "升级卡牌"}.get(name, review.asset_name(name))
         return review.branch_label(frame, index, s, vocab, names)
 
-    def _score_branch(self, backend, file, prefix, index, seed, reference, key, serial, expected, model, cache, record_result=None):
+    def _score_branch(self, backend, file, prefix, index, seed, reference, key, serial, expected, model, cache,
+                      record_result=None, inspect_menu=None, completing_target=False, fork_at=None):
         s = backend.schema
         nested = {s.Kind.CARD_SELECT, s.Kind.CONFIRM, s.Kind.CARD_REWARD, s.Kind.BUNDLE}
         actions = [*prefix, index]
         trajectory = []
         for _ in range(12):
-            frame = self._native(backend, file, actions, fork=len(prefix), seed=seed)
+            frame = self._native(backend, file, actions, fork=len(prefix) if fork_at is None else fork_at, seed=seed)
             if frame is None:
                 return None
             if (not complete_layout(frame, reference, s) or
@@ -525,12 +689,27 @@ class RoomReplay:
                     cache[identity] = result
             if result.get("model") != model:
                 return None
+            targets = single_target.options(frame, s) if len(trajectory) == 1 and inspect_menu else []
+            if len(trajectory) == 1 and inspect_menu:
+                inspect_menu(index, frame if targets else None, single_target.policy(result, targets))
             if frame.kind not in nested:
                 if record_result is not None:
                     record_result(index, frame, len(trajectory) > 1)
                 score = review.probability(result.get("pwin"))
                 return (score, trajectory) if score is not None else None
             decision = next((option["row"] for option in result.get("actions", ()) if not option.get("banned")), None)
+            if targets:
+                decision = single_target.policy(result, targets)
+                completing_target = True
+            elif completing_target:
+                # A selected deck card can require a separate confirmation. Never
+                # let the policy cancel it and score the return to the opening menu.
+                confirm = [i for i, a in enumerate(frame.table(s.Table.ACTIONS))
+                           if a[s.ActionCol.VERB] == s.Verb.CONFIRM_SELECTION]
+                if len(confirm) != 1:
+                    return None
+                decision = confirm[0]
+                completing_target = False
             if not isinstance(decision, int) or not 0 <= decision < frame.n_actions:
                 return None
             actions.append(decision)

@@ -15,6 +15,40 @@ def row(session, serial, state, *, kind="EVENT", floor=4, step=None, chosen="cho
 
 
 class ReloadTests(unittest.TestCase):
+    def test_choice_failures_precede_other_warnings_and_exclude_room_anchors(self):
+        first = row("a", 1, "entered", floor=25)
+        first.update(choice_status="completed", decision_verb="CHOOSE_OPTION", choice_result="a:2",
+                     replay_status="选择前的遗物状态或局面未与录像对齐，备选未估值")
+        after = row("a", 2, "result", floor=25, chosen="")
+        report = review.assemble_report({}, Path("test.run"), [], [], [first, after], ["A", "B"])
+        self.assertIn("1 个选择", report["warnings"][0])
+        self.assertIn("第 25 层", report["warnings"][0])
+        self.assertIn("损失排行", report["warnings"][0])
+        self.assertIn("A", report["warnings"])
+        self.assertEqual(review.alternative_warning(report["points"], set()), "")
+        self.assertEqual(review.alternative_warning(report["points"], {"a:1"}), report["warnings"][0])
+
+    def test_missing_estimates_only_count_failed_decisions_once(self):
+        point = dict(review_source="a:2", review_kind="choice", choice_results=[], floor=8)
+        failed = dict(point, replay_status="对齐失败")
+        route = dict(point, review_kind="route", review_source="a:1", floor=3,
+                     choice_results=[dict(win=.4), dict(win=None)])
+        uncertain = dict(point, comparison="uncertain", choice_results=[dict(win=.4), dict(win=.4)])
+        self.assertFalse(review.alternative_warning([point, uncertain, dict(failed, review_kind="shop")]))
+        msg = review.alternative_warning([failed, route, failed])
+        self.assertIn("2 个选择", msg)
+        self.assertIn("第 3 层", msg)
+        self.assertIn("1 个选择", review.alternative_warning([failed, route], {"a:2"}))
+
+    def test_superseded_failure_is_not_counted(self):
+        abandoned = row("a", 1, "start")
+        abandoned.update(choice_status="completed", decision_verb="CHOOSE_OPTION",
+                         replay_status="对齐失败", choice_result="a:2")
+        after = row("a", 2, "result", chosen="")
+        resumed = row("b", 3, "start", step=1)
+        report = review.assemble_report({}, Path("test.run"), [], [], [abandoned, after, resumed], [])
+        self.assertFalse(any("损失排行" in message for message in report["warnings"]))
+
     def test_superseded_incomplete_choice_does_not_leave_warning(self):
         abandoned = row("a", 1, "start")
         abandoned.update(choice_status="incomplete", replay_status="missing choice result")

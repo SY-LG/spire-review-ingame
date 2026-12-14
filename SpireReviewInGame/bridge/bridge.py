@@ -46,7 +46,8 @@ def analyze_run(args, progress):
     previous = saved_reports.load(destination)
     needs_replay = previous is not None and args.progressive and previous.get("room_replay_revision") != room_replay.REVISION \
         and room_replay.available(review.read_json(args.run))
-    if previous is not None and not args.refresh and not needs_replay:
+    deep = getattr(args, "deep", None)
+    if previous is not None and not args.refresh and not needs_replay and not deep:
         progress("已读取本地分析…")
         return previous
 
@@ -82,10 +83,15 @@ def analyze_run(args, progress):
 
         if previous is not None:
             emit(previous)
-        # Keep the saved result visible throughout an explicit refresh.
-        data = analyze(args.run, review.search_game(), emit if previous is None else lambda _: None,
-                       priority, progress, desktop=getattr(args, "desktop_replay", False),
-                       check_cancelled=check_cancelled)
+        if deep:
+            from progressive import deepen
+            data = deepen(args.run, review.search_game(), previous, deep, progress, check_cancelled,
+                          desktop=getattr(args, "desktop_replay", False))
+        else:
+            # Keep the saved result visible throughout an explicit refresh.
+            data = analyze(args.run, review.search_game(), emit if previous is None else lambda _: None,
+                           priority, progress, desktop=getattr(args, "desktop_replay", False),
+                           check_cancelled=check_cancelled)
     else:
         data = review.build_report(args.run, mod=review.search_game(), progress=progress)
 
@@ -114,12 +120,15 @@ def main():
     parser.add_argument("--preview", type=Path)
     parser.add_argument("--priority", type=Path)
     parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--deep", help="Only enumerate the single-card targets of this review source")
     parser.add_argument("--desktop-replay", action="store_true")
     parser.add_argument("--cancel", type=Path)
     args = parser.parse_args()
     if args.task == "analyze":
         if not args.run:
             parser.error("analyze requires --run")
+        if args.deep and (not args.progressive or args.refresh):
+            parser.error("--deep requires --progressive and excludes --refresh")
         if args.progressive and (args.preview is None or args.priority is None):
             parser.error("progressive analysis requires --preview and --priority")
         from progressive import AnalysisCancelled

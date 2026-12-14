@@ -103,34 +103,58 @@ class DesktopReplay:
     def __init__(self, directory):
         self.directory = directory
         self.job = None
+        self.transport = os.environ.get("SPIRE_REVIEW_TRANSPORT", "pipe")
+        self.pipe = None
         self.ready = False
         self.failed = False
         self.error = ""
+        self.evidence = None
 
     def _start(self):
         self.job = TemporaryDirectory(prefix="spire-review-desktop-")
         workspace = Path(self.job.name)
-        self.inbox = workspace / "request.json"
-        self.outbox = workspace / "response.json"
+        if self.transport == "pipe":
+            from replay_pipe import ReplayPipe
+
+            # Only the bootstrap file is shared. Never put the secret on the
+            # command line, or rely on Explorer inheriting our environment.
+            secret = os.urandom(32)
+            self.pipe = ReplayPipe(secret, server=True)
+            (workspace / "key").write_bytes(secret)
+        elif self.transport == "file":
+            self.inbox = workspace / "request.json"
+            self.outbox = workspace / "response.json"
+        else:
+            raise ValueError("SPIRE_REVIEW_TRANSPORT 只支持 pipe 或 file")
         interpreter = Path(sys.executable).with_name("pythonw.exe")
         launch_through_explorer(interpreter,
-                                ["-B", str(Path(__file__).resolve()), self.job.name, str(self.directory)],
+                                ["-B", str(Path(__file__).resolve()), self.job.name, str(self.directory), self.transport],
                                 workspace.parent)
-        info = receive(self.outbox, CONNECT_TIMEOUT)
+        if self.pipe:
+            self.pipe.accept(CONNECT_TIMEOUT)
+            info = self.pipe.receive(CONNECT_TIMEOUT)
+        else:
+            info = receive(self.outbox, CONNECT_TIMEOUT)
         if info is None:
             raise RuntimeError("桌面重放程序启动超时")
         if not info.get("ready"):
             raise RuntimeError(info.get("error") or "桌面重放程序未就绪")
         self.ready = True
 
-    def request(self, file, actions, flags, fork=-1, seed=0):
+    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=()):
         if self.failed:
             raise RuntimeError(self.error)
+        self.evidence = None
         try:
             if self.job is None:
                 self._start()
-            send(self.inbox, [str(file), actions, flags, fork, seed])
-            result = receive(self.outbox, REQUEST_TIMEOUT)
+            command = [str(file), actions, flags, fork, seed, disabled_melted]
+            if self.pipe:
+                self.pipe.send(command, REQUEST_TIMEOUT)
+                result = self.pipe.receive(REQUEST_TIMEOUT)
+            else:
+                send(self.inbox, command)
+                result = receive(self.outbox, REQUEST_TIMEOUT)
             if result is None:
                 raise RuntimeError("桌面重放程序未返回结果")
             if result.get("error"):
@@ -156,16 +180,26 @@ class DesktopReplay:
         workspace = Path(job.name)
         try:
             if self.ready:
-                (workspace / "stop").touch()
-                if receive(workspace / "closed.json", SHUTDOWN_TIMEOUT) is None:
+                if self.pipe:
+                    self.pipe.send(None, SHUTDOWN_TIMEOUT)
+                    ack = self.pipe.receive(SHUTDOWN_TIMEOUT)
+                else:
+                    (workspace / "stop").touch()
+                    ack = receive(workspace / "closed.json", SHUTDOWN_TIMEOUT)
+                if ack != {"closed": True}:
                     raise RuntimeError("等待桌面重放进程释放文件超时")
+        except OSError as exc:
+            raise RuntimeError(f"桌面重放进程关闭失败（{exc}）") from exc
         finally:
             self.ready = False
+            if self.pipe:
+                self.pipe.close()
+                self.pipe = None
             with suppress(OSError):
                 job.cleanup()
 
 
-def worker(job, directory):
+def worker(job, directory, transport):
     from room_replay import ReplayProcess
 
     replay = ReplayProcess(Path(directory))
@@ -173,31 +207,58 @@ def worker(job, directory):
     inbox = workspace / "request.json"
     outbox = workspace / "response.json"
     stop = workspace / "stop"
+    pipe = None
+
+    def respond(message):
+        if pipe:
+            pipe.send(message, REQUEST_TIMEOUT)
+        else:
+            send(outbox, message)
+
     try:
+        if transport == "pipe":
+            from replay_pipe import ReplayPipe
+
+            key = workspace / "key"
+            pipe = ReplayPipe(key.read_bytes(), server=False)
+            key.unlink()
+        elif transport != "file":
+            raise ValueError("未知的桌面重放通信方式")
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.SetErrorMode(0x0001 | 0x0002 | 0x8000)
         kernel.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
         kernel.GetModuleHandleW.restype = ctypes.c_void_p
         if kernel.GetModuleHandleW("gameoverlayrenderer64.dll"):
-            send(outbox, {"error": "桌面重放程序仍加载了 Steam 游戏内覆盖层"})
+            respond({"error": "桌面重放程序仍加载了 Steam 游戏内覆盖层"})
             return
-        send(outbox, {"ready": True})
-        while (command := receive(inbox, 90, stop)) is not None:
-            path, actions, flags, fork, seed = command
+        respond({"ready": True})
+        while True:
+            # A long combat-only floor can leave a worker idle. Losing the pipe
+            # wakes the reader immediately even if the parent was force-closed.
+            command = pipe.receive(None) if pipe else receive(inbox, 90, stop)
+            if command is None:
+                break
+            path, actions, flags, fork, seed, disabled_melted = command
             try:
-                data = replay.request(Path(path), actions, flags, fork, seed)
+                data = replay.request(Path(path), actions, flags, fork, seed, disabled_melted)
             except RuntimeError as exc:
-                send(outbox, {"error": str(exc)})
+                respond({"error": str(exc)})
                 return
-            send(outbox, {"frame": base64.b64encode(data).decode("ascii") if data else None, "evidence": replay.evidence})
+            respond({"frame": base64.b64encode(data).decode("ascii") if data else None, "evidence": replay.evidence})
     except (OSError, EOFError):
         return
     finally:
-        replay.close()
-        # A native process can keep the installer staging directory locked on Windows.
-        # Acknowledge shutdown only after it has exited and released the runtime DLLs.
-        with suppress(OSError):
-            send(workspace / "closed.json", {"closed": True})
+        try:
+            replay.close()
+            # Acknowledge only after the native process released the runtime DLLs.
+            with suppress(OSError):
+                if pipe:
+                    pipe.send({"closed": True}, SHUTDOWN_TIMEOUT)
+                elif transport == "file":
+                    send(workspace / "closed.json", {"closed": True})
+        finally:
+            if pipe:
+                pipe.close()
 
 
 if __name__ == "__main__":

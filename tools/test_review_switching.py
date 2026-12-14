@@ -135,7 +135,11 @@ class Program {
         ViewTests.Run();
         DetailTests.Run();
         using var worker = new ReviewWorker(args[0]);
+        worker.ParallelFloors = true;
+        worker.ChoicesFirst = true;
         var job = worker.Analyze("A", false);
+        worker.ParallelFloors = false;
+        worker.ChoicesFirst = false;
         bool refused = false;
         try { worker.Analyze("B", false); } catch (InvalidOperationException) { refused = true; }
         ViewTests.Check(refused, "real worker refuses overlapping analyses");
@@ -167,6 +171,7 @@ class Program {
 class DetailTests {
     public static void Run() {
         CheckChoiceLoss();
+        CheckComparisonRefresh();
         var pos = new Position { Hp = 45, MaxHp = 80, Chosen = "实选牌", Pwin = .35, ActionAfterPwin = .38,
             Context = new HandContext { Block = 12, Energy = 0, Buffs = new() { "虚弱 1" },
                 Hand = new() { "打击" }, Potions = new() { "火焰药水" }, Enemies = new() {
@@ -189,6 +194,43 @@ class DetailTests {
         ViewTests.Check(text.Contains("敌人状态未记录") && text.Contains("药水  未记录"), "missing combat data never claims empty inventory");
     }
 
+    static void CheckComparisonRefresh() {
+        var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        var pos = JsonSerializer.Deserialize<Position>("""
+            {"id":"12/rest","review_kind":"choice","choice_results":[
+             {"action":2,"label":"休息","played":true,"win":0.9517},
+             {"action":3,"label":"锻造","win":0.8896,"targets":[{"label":"电击","ai":true}]}]}
+            """, options)!;
+        var state = new ComparisonState(pos.Id, pos.ChoiceResults[1].Action, -1, false, false);
+        ViewTests.Check(ComparisonState.Resolve(pos, null).Expanded == null,
+            "rest initially leaves the smith alternative closed");
+        for (int n = 0; n < 7; n++) {
+            pos = JsonSerializer.Deserialize<Position>(JsonSerializer.Serialize(pos))!;
+            pos.ChoiceResults.Reverse();
+            var opened = ComparisonState.Resolve(pos, state).Expanded;
+            ViewTests.Check(opened?.Targets.Single().Label == "电击" && opened.Action == 3,
+                "new preview preserves the smith alternative " + n);
+        }
+        var smith = pos.ChoiceResults.Single(c => c.Action == 3);
+        pos.PlayedOperation!.Played = false;
+        smith.Played = true;
+        ViewTests.Check(ComparisonState.Resolve(pos, null).Expanded == smith &&
+            ComparisonState.Resolve(pos, state with { Action = null }).Expanded == null,
+            "explicit collapse remains distinct from default expansion");
+        for (int n = 0; n < 10; n++) smith.Targets.Add(new Choice());
+        var paging = state with { Page = 1, MoreOptions = true };
+        var refreshed = ComparisonState.Resolve(pos, paging);
+        ViewTests.Check(refreshed.Expanded == smith && refreshed.Page == 1 && refreshed.MoreOptions,
+            "pagination and more options survive preview refreshes");
+        var other = ComparisonState.Resolve(pos, paging with { Node = "16/rest" });
+        ViewTests.Check(other.Page == -1 && !other.MoreOptions, "do not carry state to another node");
+        pos.Initial = new Position { ChoiceResults = new() { new Choice { Action = 3,
+            Targets = new() { new Choice { Label = "电击" } } } } };
+        var initial = ComparisonState.Resolve(pos, paging with { UseInitial = true });
+        ViewTests.Check(initial.UseInitial && initial.Expanded?.Targets.Count == 1 && initial.Page == -1,
+            "initial comparison resolves fresh targets and clamps stale pages");
+    }
+
     static void CheckChoiceLoss() {
         static Position ChoicePoint(string label, double before, double actual, double? other) => new() {
             ReviewKind = "choice", ReviewLabel = label, ReviewBefore = before, Pwin = actual,
@@ -202,6 +244,79 @@ class DetailTests {
         var route = ChoicePoint("右路", .70, .67, .70);
         route.ReviewKind = "route";
         var tie = ChoicePoint("并列", .7, .6, .6);
+        var fire = ChoicePoint("锻造", .9536, .9489, .9528);
+        var smith = fire.ChoiceResults[0];
+        smith.Win = .9511;
+        smith.TargetCount = 8;
+        smith.TargetComparison = "stable";
+        smith.TargetLoss = .0022;
+        smith.Targets.Add(new Choice { Label="防御", Win=.9511, Ai=true, ReplaySamples=4 });
+        smith.Targets.Add(new Choice { Label="内核加速", Win=.9489, Played=true, ReplaySamples=4 });
+        ViewTests.Check(Math.Abs(fire.OperationLoss!.Value-.0017)<1e-10 &&
+            Math.Abs(fire.ChoiceLoss!.Value-.0039)<1e-10 && fire.PartialTargets &&
+            Position.OrderChoices(new[]{fire},ReviewOrder.Loss).Count()==1,
+            "operation and target gaps counted once on one point");
+        ViewTests.Check(ComparisonSummary(fire).EndsWith("选择损失  0.39 个百分点\n操作 0.17　·　选牌 0.22") &&
+            LossText(fire, fire.ChoiceLoss!.Value) == "0.39 个百分点",
+            "partial card coverage keeps the measured loss without a suffix");
+        ViewTests.Check(ComparisonRows(fire).Count()==2 && ComparisonRows(fire).Last().Peak &&
+            !ComparisonRows(fire).First().Peak && TargetRows(smith).Last().Delta=="+0.22" &&
+            !TargetRows(smith).Any(c => c.Peak) && ComparisonRows(fire).Last().Delta=="+0.17",
+            "different operation and target baselines, only the operation can carry a diamond");
+        ViewTests.Check(!ComparisonRows(tie).Any(c => c.Peak) &&
+            !ComparisonRows(ChoicePoint("近似",.8,.60611,.60612)).Any(c=>c.Peak),
+            "ties and indistinguishable displayed rates get no unique mark");
+        fire.Pwin = .86;
+        ViewTests.Check(ComparisonRows(fire).Single(r=>r.Actual).Delta=="-8.89" &&
+            Math.Abs(fire.ChoiceLoss!.Value-.0039)<1e-10, "random outcomes never inflate staged loss");
+        smith.TargetLoss = .12;
+        ViewTests.Check(fire.ChoiceLoss is null, "reject inflated target loss");
+        smith.TargetComparison = "uncompared";
+        smith.TargetLoss = null;
+        smith.Targets.RemoveAt(1);
+        smith.Targets[0].Played = true;
+        ViewTests.Check(fire.ChoiceLoss == fire.OperationLoss && smith.VerifiedTargetLoss == 0 &&
+            ComparisonSummary(fire).EndsWith("选择损失  0.17 个百分点\n操作 0.17　·　选牌 0.00") &&
+            LossText(fire, fire.ChoiceLoss!.Value) == "0.17 个百分点" && smith.TargetLoss is null,
+            "one evaluated card gives a zero card gap without overwriting the report");
+        fire.ChoiceResults[1].Win = .9;
+        ViewTests.Check(fire.ChoiceLoss == 0 && fire.PartialTargets &&
+            ComparisonSummary(fire).EndsWith("选择损失  0.00 个百分点\n操作 0.00　·　选牌 0.00") &&
+            !Position.OrderChoices(new[]{fire},ReviewOrder.Loss).Any(),
+            "zero within one evaluated card stays out of the mistake ranking");
+        smith.Targets[0].Ai = false;
+        ViewTests.Check(fire.ChoiceLoss is null && ComparisonSummary(fire).Contains("暂无完整估值"),
+            "missing AI pick cannot become a zero loss");
+        smith.Targets[0].Ai = true;
+        smith.Targets[0].ReplaySamples = 8;
+        ViewTests.Check(fire.ChoiceLoss is null, "mismatched single-target samples stay invalid");
+        smith.Targets[0].ReplaySamples = 4;
+        smith.Targets[0].Win = .7;
+        ViewTests.Check(fire.ChoiceLoss is null, "mismatched single-target estimate stays invalid");
+        smith.Conditional = true;
+        ViewTests.Check(fire.ChoiceLoss == 0, "a revealed menu compares only the evaluated cards in that branch");
+        smith.Conditional = false;
+        smith.Targets[0].Win = smith.Win;
+        smith.Targets.Add(new Choice { Label="另一张牌", Win=.9509, ReplaySamples=4 });
+        ViewTests.Check(fire.ChoiceLoss is null, "uncompared status must describe a single evaluated card");
+        smith.TargetComparison = "uncertain";
+        ViewTests.Check(fire.ChoiceLoss is null && ComparisonSummary(fire).Contains("选择损失  暂无法确定优劣"),
+            "uncertain comparison cannot become a zero card gap");
+        fire.ChoiceResults[1].Win = .9528;
+        ViewTests.Check(fire.ChoiceLoss == fire.OperationLoss &&
+            ComparisonSummary(fire).EndsWith("操作 0.17　·　选牌 暂无法确定优劣"),
+            "retain proven operation loss when card comparison is uncertain");
+        smith.Targets.RemoveAt(1);
+        smith.TargetComparison = "uncompared";
+        var shop = ChoicePoint("购买遗物", .93, .8288, .9481);
+        shop.ChoiceResults.Add(new Choice {Label="删牌",Win=.91,TargetCount=21, ReplaySamples=4,
+            Targets=new(){new Choice{Win=.91, Ai=true, ReplaySamples=4}}});
+        ViewTests.Check(shop.PartialTargets && ComparisonSummary(shop).EndsWith("选择损失  11.93 个百分点") &&
+            LossText(shop, shop.ChoiceLoss!.Value)=="11.93 个百分点",
+            "unselected partial removal does not add a qualifier to purchase loss");
+        fire.Initial = new Position { ChoiceResults = tie.ChoiceResults, Comparison = "stable" };
+        ViewTests.Check(fire.InitialView().ChoiceLoss==0 && fire.ChoiceLoss>0,
+            "looking at the initial comparison never resets ranking");
         var incomplete = ChoicePoint("部分估值", .82, .75, .79);
         incomplete.ChoiceResults.Add(new Choice { Label = "未完成" });
         var fight = ChoicePoint("战斗", .85, .4, .8);
@@ -303,13 +418,15 @@ def main():
         (root / "bridge").mkdir()
         (root / "bridge/python.path").write_text(sys.executable)
         (root / "bridge/bridge.py").write_text('''
-import argparse, json, time
+import argparse, json, os, time
 from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument('command')
 for name in ('output', 'run', 'preview', 'priority', 'cancel'): p.add_argument('--' + name)
 for name in ('progressive', 'desktop-replay', 'refresh'): p.add_argument('--' + name, action='store_true')
 a = p.parse_args()
+assert os.environ["SPIRE_REVIEW_WORKERS"] == ("2" if a.run == "A" else "1")
+assert os.environ["SPIRE_REVIEW_PRIORITY"] == ("choices" if a.run == "A" else "normal")
 if a.run == 'A':
     Path(a.preview).write_text(json.dumps({'title': 'A preview'}))
     until = time.monotonic() + 8

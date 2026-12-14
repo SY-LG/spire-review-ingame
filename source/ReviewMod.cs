@@ -90,6 +90,8 @@ internal sealed class ReviewWorker : IDisposable
     private Report? _preview;
     private volatile string? _priorityPath;
     public volatile string Progress = "";
+    public bool ParallelFloors { get; set; } = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_WORKERS") == "2";
+    public bool ChoicesFirst { get; set; } = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_PRIORITY") == "choices";
 
     public ReviewWorker(string folder)
     {
@@ -99,7 +101,7 @@ internal sealed class ReviewWorker : IDisposable
     }
 
     public Task<RunIndex> GetRuns() => Task.Run(() => Run<RunIndex>("list", null));
-    public Task<Report> Analyze(string path, bool refresh)
+    public Task<Report> Analyze(string path, bool refresh, string? deepSource = null)
     {
         if (_activeAnalysis is { IsCompleted: false })
             throw new InvalidOperationException("上一局仍在分析。");
@@ -107,7 +109,11 @@ internal sealed class ReviewWorker : IDisposable
         _analysisCancellation = new CancellationTokenSource();
         var token = _analysisCancellation.Token;
         Interlocked.Exchange(ref _preview, null);
-        return _activeAnalysis = Task.Run(() => Run<Report>("analyze", path, refresh, token));
+        // Snapshot the UI preferences now. Toggling while browsing never changes an active job.
+        var workers = ParallelFloors && deepSource == null ? 2 : 1;
+        var choicesFirst = ChoicesFirst;
+        return _activeAnalysis = Task.Run(() => Run<Report>("analyze", path, refresh, token, deepSource,
+            workers, choicesFirst));
     }
 
     public void CancelAnalysis() => _analysisCancellation?.Cancel();
@@ -145,7 +151,8 @@ internal sealed class ReviewWorker : IDisposable
         catch (UnauthorizedAccessException) { }
     }
 
-    private async Task<T> Run<T>(string command, string? run, bool refresh = false, CancellationToken cancellation = default)
+    private async Task<T> Run<T>(string command, string? run, bool refresh = false,
+        CancellationToken cancellation = default, string? deepSource = null, int workers = 1, bool choicesFirst = false)
     {
         Progress = command == "list" ? "正在读取对局…" : "正在读取录制…";
         var scratch = Path.Combine(System.Environment.GetFolderPath(
@@ -174,6 +181,8 @@ internal sealed class ReviewWorker : IDisposable
             start.ArgumentList.Add(output);
             if (run is not null)
             {
+                start.Environment["SPIRE_REVIEW_WORKERS"] = workers.ToString(CultureInfo.InvariantCulture);
+                start.Environment["SPIRE_REVIEW_PRIORITY"] = choicesFirst ? "choices" : "normal";
                 start.ArgumentList.Add("--run");
                 start.ArgumentList.Add(run);
                 start.ArgumentList.Add("--progressive");
@@ -186,6 +195,11 @@ internal sealed class ReviewWorker : IDisposable
                 start.ArgumentList.Add(cancel);
                 if (refresh)
                     start.ArgumentList.Add("--refresh");
+                if (!string.IsNullOrEmpty(deepSource))
+                {
+                    start.ArgumentList.Add("--deep");
+                    start.ArgumentList.Add(deepSource);
+                }
                 _priorityPath = priority;
             }
             start.Environment["PYTHONIOENCODING"] = "utf-8";
@@ -297,14 +311,15 @@ internal sealed class ReviewView : IDisposable
 {
     private static readonly Color Gold = new("dfbd79"), Ink = new("e9e1cd"), Muted = new("b3ad9d"),
         Line = new("595046"), Panel = new("171a21"), Inner = new("20242d"), Mark = new("edd39c"),
-        Red = new("f2a18d"), Green = new("a9cfac");
+        Red = new("f2a18d"), Green = new("a9cfac"),
+        ResultBlue = new("c7d7e5"), HighestGreen = new("b3e1bc");
     private readonly SceneTree _tree;
     private readonly ReviewWorker _worker;
     private readonly ReplayCheckpointRecorder? _checkpoints;
     private readonly CanvasLayer _layer;
     private readonly Button _open;
     private readonly Control _overlay;
-    private readonly Control _help;
+    private Control? _activeDialog;
     private readonly ItemList _runs;
     private readonly Button _analyze;
     private readonly Button _reanalyze;
@@ -351,6 +366,7 @@ internal sealed class ReviewView : IDisposable
     private IReadOnlyList<Position> _points = Array.Empty<Position>();
     private readonly List<string?> _targets = new();
     private string? _positionId;
+    private ComparisonState? _comparisonState;
     private int _pointIndex = -1;
     private bool _previousF4;
     private bool _previousEscape;
@@ -397,10 +413,15 @@ internal sealed class ReviewView : IDisposable
         var title = Label("尖塔复盘", 32, Gold);
         title.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         header.AddChild(title);
+        var settings = Button("");
+        settings.CustomMinimumSize = new Vector2(42, 34);
+        settings.TooltipText = settings.AccessibilityName = "复算设置";
+        settings.Draw += () => DrawGear(settings);
+        header.AddChild(settings);
         // The CJK full-width mark has asymmetric side bearings in the game font.
         var help = Button("?");
         help.Alignment = HorizontalAlignment.Center;
-        help.CustomMinimumSize = new Vector2(42, 34);
+        help.CustomMinimumSize = settings.CustomMinimumSize;
         help.TooltipText = "常见问题与分析说明";
         help.AddThemeFontSizeOverride("font_size", 19);
         header.AddChild(help);
@@ -446,6 +467,9 @@ internal sealed class ReviewView : IDisposable
         _backgroundStatus = Label("", 16, Muted, wrap: true);
         main.AddChild(_backgroundStatus);
         _backgroundStatus.Visible = false;
+        _notes = Label("", 15, Mark, wrap: true);
+        _notes.Visible = false;
+        main.AddChild(_notes);
 
         var tabs = Row(main, 8);
         foreach (var (label, tab) in new (string, Tab)[]
@@ -552,15 +576,33 @@ internal sealed class ReviewView : IDisposable
         content.AddChild(_details);
         _comparison = Vertical(content, 6);
 
-        _notes = Label("", 15, Muted, wrap: true);
-        main.AddChild(_notes);
-        _help = BuildHelp(help);
-        _overlay.Hidden += _help.Hide;
+        BuildSettings(settings);
+        BuildHelp(help);
         Switch(Tab.Curve);
         UpdateActions();
     }
 
-    private Control BuildHelp(Button opener)
+    private static void DrawGear(Button button)
+    {
+        // Draw the outline directly so it does not depend on the game's font.
+        var center = button.Size / 2;
+        var color = button.ButtonPressed ? Gold : button.IsHovered() ? Mark : Ink;
+        var outline = new Vector2[8 * 4 + 1];
+        for (var i = 0; i < 8; i++)
+        {
+            var angle = i * Mathf.Tau / 8;
+            outline[i * 4] = center + Vector2.FromAngle(angle - .25f) * 7.5f;
+            outline[i * 4 + 1] = center + Vector2.FromAngle(angle - .14f) * 10;
+            outline[i * 4 + 2] = center + Vector2.FromAngle(angle + .14f) * 10;
+            outline[i * 4 + 3] = center + Vector2.FromAngle(angle + .25f) * 7.5f;
+        }
+        outline[^1] = outline[0];
+        button.DrawPolyline(outline, color, 1.7f, true);
+        button.DrawArc(center, 3.3f, 0, Mathf.Tau, 32, color, 1.7f, true);
+    }
+
+    private (VBoxContainer Body, ScrollContainer Scroll, Button Close) BuildDialog(
+        Button opener, string heading, Vector2 size, string note)
     {
         var shade = new ColorRect
         {
@@ -568,6 +610,7 @@ internal sealed class ReviewView : IDisposable
             MouseFilter = Control.MouseFilterEnum.Stop, MouseForcePassScrollEvents = false
         };
         _overlay.AddChild(shade);
+        _overlay.Hidden += shade.Hide;
         Fill(shade);
         var center = new CenterContainer();
         shade.AddChild(center);
@@ -576,18 +619,23 @@ internal sealed class ReviewView : IDisposable
         center.AddChild(panel);
         panel.AddThemeStyleboxOverride("panel", Box(Panel, Gold, 2, 20));
         void Resize() => panel.CustomMinimumSize = new Vector2(
-            Math.Min(820, shade.Size.X * .92f), Math.Min(760, shade.Size.Y * .9f));
+            Math.Min(size.X, shade.Size.X * .92f), Math.Min(size.Y, shade.Size.Y * .9f));
         shade.Resized += Resize;
 
         var layout = Vertical(panel, 12);
         var header = Row(layout, 8);
-        var title = Label("复盘说明", 27, Gold);
+        var title = Label(heading, 27, Gold);
         title.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         header.AddChild(title);
         var close = Button("关闭  Esc");
         header.AddChild(close);
         close.Pressed += shade.Hide;
-        shade.Hidden += () => { if (opener.IsVisibleInTree()) opener.GrabFocus(); };
+        shade.Hidden += () =>
+        {
+            if (_activeDialog != shade) return;
+            _activeDialog = null;
+            if (opener.IsVisibleInTree()) opener.GrabFocus();
+        };
 
         var scroll = new ScrollContainer
         {
@@ -597,6 +645,70 @@ internal sealed class ReviewView : IDisposable
         layout.AddChild(scroll);
         var body = Vertical(scroll, 9);
         body.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        layout.AddChild(Label(note, 15, Muted, wrap: true));
+        opener.Pressed += () =>
+        {
+            _activeDialog = shade;
+            Resize();
+            shade.Show();
+            scroll.ScrollVertical = 0;
+            close.GrabFocus();
+        };
+        return (body, scroll, close);
+    }
+
+    // Keep keyboard focus in the dialog while background analysis continues.
+    private static void TrapFocus(params Button[] controls)
+    {
+        for (var i = 0; i < controls.Length; i++)
+        {
+            var control = controls[i];
+            control.FocusPrevious = control.FocusNeighborTop = control.GetPathTo(controls[(i + controls.Length - 1) % controls.Length]);
+            control.FocusNext = control.FocusNeighborBottom = control.GetPathTo(controls[(i + 1) % controls.Length]);
+            control.FocusNeighborLeft = control.FocusNeighborRight = control.GetPathTo(control);
+        }
+    }
+
+    private void BuildSettings(Button opener)
+    {
+        var (body, _, close) = BuildDialog(opener, "复算设置", new Vector2(580, 350),
+            "设置从下次整局分析起生效，退出游戏后恢复默认。\n要复算已保存的报告，请点击「重新分析」。");
+        Button SwitchOption(string name, string description, bool enabled, Action<bool> write)
+        {
+            var row = Row(Surface(body, 0), 16);
+            var text = Vertical(row, 4);
+            text.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            text.AddChild(Label(name, 19, Mark));
+            text.AddChild(Label(description, 16, Ink, wrap: true));
+            var toggle = Button("");
+            toggle.AccessibilityName = name;
+            toggle.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+            toggle.ToggleMode = true;
+            toggle.AddThemeColorOverride("font_pressed_color", HighestGreen);
+            toggle.AddThemeColorOverride("font_hover_pressed_color", HighestGreen);
+            toggle.AddThemeStyleboxOverride("pressed", Box(new Color("23372e"), Green, 1, 7));
+            toggle.AddThemeStyleboxOverride("hover_pressed", Box(new Color("23372e"), HighestGreen, 1, 7));
+            void Update(bool on) => toggle.Text = on ? "已开启" : "已关闭";
+            toggle.SetPressedNoSignal(enabled);
+            Update(enabled);
+            toggle.Toggled += on =>
+            {
+                write(on);
+                Update(on);
+            };
+            row.AddChild(toggle);
+            return toggle;
+        }
+        var parallel = SwitchOption("并行计算", "同时计算两个楼层，会占用更多内存和 CPU。如果游戏卡顿，请关闭此项。",
+            _worker.ParallelFloors, value => _worker.ParallelFloors = value);
+        var choices = SwitchOption("局外优先", "先计算有局外选择的短楼层。你点击的节点仍会优先计算。",
+            _worker.ChoicesFirst, value => _worker.ChoicesFirst = value);
+        TrapFocus(close, parallel, choices);
+    }
+
+    private void BuildHelp(Button opener)
+    {
+        var (body, scroll, close) = BuildDialog(opener, "复盘说明", new Vector2(820, 760), ReviewHelp.Note);
         body.AddChild(Label("基础概念", 20, Gold));
         var concepts = Vertical(Surface(body, 0), 7);
         foreach (var (term, definition) in ReviewHelp.Concepts)
@@ -610,7 +722,7 @@ internal sealed class ReviewView : IDisposable
             line.AddChild(description);
         }
         body.AddChild(Label("常见问题", 20, Gold));
-        var items = new List<(Button Button, Label Answer)>();
+        var items = new List<(Button Button, Control Answer)>();
         void Expand(int selected)
         {
             for (var i = 0; i < items.Count; i++)
@@ -621,7 +733,7 @@ internal sealed class ReviewView : IDisposable
                 button.AddThemeColorOverride("font_color", answer.Visible ? Mark : Ink);
             }
         }
-        foreach (var (_, text) in ReviewHelp.Questions)
+        foreach (var item in ReviewHelp.Questions)
         {
             var index = items.Count;
             var question = Button("");
@@ -629,39 +741,103 @@ internal sealed class ReviewView : IDisposable
             question.AutowrapMode = TextServer.AutowrapMode.WordSmart;
             question.AddThemeFontSizeOverride("font_size", 17);
             body.AddChild(question);
-            var answer = Label("A：" + text, 17, Ink, wrap: true);
-            answer.AddThemeConstantOverride("line_spacing", 3);
-            body.AddChild(answer);
+            var answer = Vertical(body, 10);
+            var text = Label("A：" + item.Answer, 17, item.Example == ReviewHelp.Illustration.AiWeight ? Mark : Ink, wrap: true);
+            text.AddThemeConstantOverride("line_spacing", 3);
+            answer.AddChild(text);
+            if (item.Example == ReviewHelp.Illustration.AiWeight) AddWeightExample(answer);
+            if (item.Example == ReviewHelp.Illustration.ChoiceLoss) AddChoiceLossExample(answer);
+            if (item.Example == ReviewHelp.Illustration.Legend) AddComparisonLegend(answer);
             items.Add((question, answer));
-            question.Pressed += () =>
+            question.Pressed += async () =>
             {
                 Expand(answer.Visible ? -1 : index);
-                if (answer.Visible)
-                    Callable.From(() =>
-                    {
-                        if (answer.IsVisibleInTree()) scroll.EnsureControlVisible(answer);
-                    }).CallDeferred();
+                if (!answer.Visible) return;
+                // Let wrapped text and the previously open answer finish resizing first.
+                await _tree.ToSignal(_tree, SceneTree.SignalName.ProcessFrame);
+                if (!GodotObject.IsInstanceValid(answer) || !answer.IsVisibleInTree()) return;
+                scroll.EnsureControlVisible(answer);
+                scroll.EnsureControlVisible(question);
             };
         }
-        layout.AddChild(Label(ReviewHelp.Note, 15, Muted, wrap: true));
-        // Keep keyboard focus in the dialog while background analysis continues.
-        var controls = new[] { close }.Concat(items.Select(item => item.Button)).ToArray();
-        for (var i = 0; i < controls.Length; i++)
+        TrapFocus(items.Select(item => item.Button).Prepend(close).ToArray());
+        opener.Pressed += () => Expand(0);
+    }
+
+    private void AddExampleRow(Node table, params (string Text, Color Color)[] cells)
+    {
+        var row = Row(table, 12);
+        for (var i = 0; i < cells.Length; i++)
         {
-            var control = controls[i];
-            control.FocusPrevious = control.FocusNeighborTop = control.GetPathTo(controls[(i + controls.Length - 1) % controls.Length]);
-            control.FocusNext = control.FocusNeighborBottom = control.GetPathTo(controls[(i + 1) % controls.Length]);
-            control.FocusNeighborLeft = control.FocusNeighborRight = control.GetPathTo(control);
+            var cell = Label(cells[i].Text, 16, cells[i].Color);
+            if (i == 0)
+                cell.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            else
+            {
+                cell.CustomMinimumSize = new Vector2(90, 0);
+                cell.HorizontalAlignment = HorizontalAlignment.Right;
+            }
+            row.AddChild(cell);
         }
-        opener.Pressed += () =>
+    }
+
+    private void AddWeightExample(Node answer)
+    {
+        answer.AddChild(Label(ReviewHelp.WeightExplanation, 17, Ink, wrap: true));
+        answer.AddChild(Label(ReviewHelp.WeightExample, 17, Ink, wrap: true));
+        var table = Vertical(Surface(answer, 0), 4);
+        AddExampleRow(table, ("选项", Muted), ("AI 权重", Muted), ("预计胜率", Muted));
+        AddExampleRow(table, ("锻造 A", Ink), ("70%", Mark), ("80%", Ink));
+        AddExampleRow(table, ("锻造 B", Ink), ("30%", Ink), ("83%", HighestGreen));
+        answer.AddChild(Label(ReviewHelp.WeightComparison, 17, Ink, wrap: true));
+        answer.AddChild(Label(ReviewHelp.WeightConclusion, 17, Mark, wrap: true));
+    }
+
+    private void AddChoiceLossExample(Node answer)
+    {
+        var table = Vertical(Surface(answer, 0), 4);
+        AddExampleRow(table, ("选项", Muted), ("预计胜率", Muted));
+        AddExampleRow(table, ("休息", Ink), ("80%", Ink));
+        AddExampleRow(table, ("锻造 A", Ink), ("78%", Ink));
+        AddExampleRow(table, ("锻造 B（实选）", Mark), ("75%", Mark));
+        var steps = Label(ReviewHelp.LossSteps, 16, Ink, wrap: true);
+        steps.AddThemeConstantOverride("line_spacing", 4);
+        answer.AddChild(steps);
+        answer.AddChild(Label(ReviewHelp.LossTotal, 17, Mark, wrap: true));
+        answer.AddChild(Label(ReviewHelp.LossNote, 16, Ink, wrap: true));
+    }
+
+    private void AddComparisonLegend(Node answer)
+    {
+        var examples = Vertical(Surface(answer, 0), 9);
+        void Example((string Role, double Win, string Meaning) sample, Color color,
+            bool actual = false, bool peak = false)
         {
-            Expand(0);
-            Resize();
-            shade.Show();
-            scroll.ScrollVertical = 0;
-            close.GrabFocus();
+            var row = ComparisonLine(examples, actual);
+            var role = Label(sample.Role, 16, color);
+            role.CustomMinimumSize = new Vector2(94, 0);
+            row.AddChild(role);
+            row.AddChild(ComparisonRate(sample.Win, color, peak));
+            var meaning = Label(sample.Meaning, 16, Ink, wrap: true);
+            meaning.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            row.AddChild(meaning);
+            row.AddThemeConstantOverride("separation", 14);
+        }
+        Example(ReviewHelp.Played, Mark);
+        Example(ReviewHelp.Actual, ResultBlue, actual: true);
+        Example(ReviewHelp.Best, Muted, peak: true);
+        var actualRole = $"[color=#{ResultBlue.ToHtml(false)}]{ReviewHelp.Actual.Role}[/color]";
+        var note = new RichTextLabel
+        {
+            BbcodeEnabled = true, Text = ReviewHelp.LegendNote(actualRole),
+            FitContent = true, ScrollActive = false, AutowrapMode = TextServer.AutowrapMode.WordSmart,
+            MouseFilter = Control.MouseFilterEnum.Ignore
         };
-        return shade;
+        note.AddThemeFontOverride("normal_font", _font);
+        note.AddThemeFontSizeOverride("normal_font_size", 16);
+        note.AddThemeColorOverride("default_color", Ink);
+        note.AddThemeConstantOverride("line_separation", 3);
+        answer.AddChild(note);
     }
 
     public void Tick()
@@ -680,7 +856,7 @@ internal sealed class ReviewView : IDisposable
             Toggle();
         if (_overlay.Visible && escape && !_previousEscape)
         {
-            if (_help.Visible) _help.Hide();
+            if (_activeDialog is not null) _activeDialog.Hide();
             else _overlay.Hide();
         }
         _previousF4 = f4;
@@ -733,6 +909,7 @@ internal sealed class ReviewView : IDisposable
         _mainStatus.Text = "正在读取这局…";
         _mainStatus.TooltipText = "";
         _notes.Text = "";
+        _notes.Visible = false;
         Switch(Tab.Curve);
         if (_analysisRun?.Path == run.Path && _analysisPreview is { } preview)
             Display(preview);
@@ -920,6 +1097,8 @@ internal sealed class ReviewView : IDisposable
         }
         _mainStatus.TooltipText = report.Model.Count > 0 ? "模型  " + string.Join("、", report.Model) : "";
         _notes.Text = string.Join("  ", report.Warnings.Distinct().Take(2));
+        _notes.TooltipText = string.Join("\n", report.Warnings.Distinct());
+        _notes.Visible = _notes.Text.Length > 0;
         if (!preserveSelection)
             _sort.Select(0);
         Switch(preserveSelection ? _tab : Tab.Curve, preserveSelection ? _positionId : null,
@@ -929,6 +1108,8 @@ internal sealed class ReviewView : IDisposable
     private void Switch(Tab tab, string? selection = null, bool preserveListScroll = false)
     {
         var scroll = preserveListScroll ? CaptureListScroll() : default;
+        if (!preserveListScroll)
+            _comparisonState = null;
         _tab = tab;
         _positionId = selection;
         for (var i = 0; i < _tabs.Count; i++)
@@ -1097,7 +1278,7 @@ internal sealed class ReviewView : IDisposable
 
     private void StepPoint(int direction)
     {
-        if (_help.Visible)
+        if (_activeDialog is not null)
             return;
         var next = _pointIndex + direction;
         if (next >= 0 && next < _points.Count)
@@ -1121,7 +1302,10 @@ internal sealed class ReviewView : IDisposable
         if (userSelected && _reportTask is not null && _reviewedRun == _analysisRun?.Path && _pendingAnalysis is null)
             _worker.Prefer(pos.Floor, pos.ReviewSource.Length > 0 ? pos.ReviewSource : pos.Id);
         if (_positionId != pos.Id)
+        {
+            _comparisonState = null;
             _detailScroll.ScrollVertical = 0;
+        }
         ClearComparison();
         _positionId = pos.Id;
         _pointIndex = -1;
@@ -1168,8 +1352,39 @@ internal sealed class ReviewView : IDisposable
         }
     }
 
-    private void ShowComparison(Position pos)
+    private void StartDeepAnalysis(Position point)
     {
+        if (SelectedRun is not { } run || run.Path != _reviewedRun || _reportTask != null ||
+            _readTask != null || _analysisBlocked || _report is null || _report.SavedAt.Length == 0)
+            return;
+        _analysisRun = run;
+        _analysisPreview = _report;
+        _reportTask = _worker.Analyze(run.Path, false, point.ReviewSource);
+        UpdateActions();
+    }
+
+    private void ShowComparison(Position original)
+    {
+        var (pos, expanded, page, moreOptions, useInitial) = ComparisonState.Resolve(original, _comparisonState);
+        void RefreshBranch(Choice? branch, int nextPage, bool allOptions)
+        {
+            _comparisonState = new(original.Id, branch?.Action, nextPage, allOptions, useInitial);
+            ClearComparison();
+            ShowComparison(original);
+        }
+        Button Link(string text, Action action, Color color)
+        {
+            var link = Button(text);
+            link.CustomMinimumSize = new Vector2(0, 26);
+            link.Flat = true;
+            link.AddThemeFontSizeOverride("font_size", 15);
+            link.AddThemeColorOverride("font_color", color);
+            link.AddThemeStyleboxOverride("normal", new StyleBoxEmpty());
+            link.AddThemeStyleboxOverride("hover", Box(Inner, Line, 0, 0));
+            link.AddThemeStyleboxOverride("pressed", Box(Inner, Line, 0, 0));
+            link.Pressed += action;
+            return link;
+        }
         _comparison.Visible = true;
         _details.Text = $"第 {pos.Floor} 层 · {pos.Stage}";
         if (pos.Effects.Count > 0)
@@ -1189,7 +1404,7 @@ internal sealed class ReviewView : IDisposable
         });
         Divider();
         var header = Row(_comparison, 5);
-        void Cell(HBoxContainer row, string text, int width, Color color, int size = 16, bool right = false)
+        Label Cell(HBoxContainer row, string text, int width, Color color, int size = 16, bool right = false)
         {
             var label = Label(text, size, color, wrap: true);
             if (width == 0)
@@ -1199,32 +1414,153 @@ internal sealed class ReviewView : IDisposable
             if (right)
                 label.HorizontalAlignment = HorizontalAlignment.Right;
             row.AddChild(label);
+            return label;
         }
-        Cell(header, "选项与结果", 0, Muted, 15);
+        var hasTargets = pos.ChoiceResults.Any(c => c.Targets.Count > 0);
+        Cell(header, hasTargets ? "操作与目标" : "选项与结果", 0, Muted, 15);
         Cell(header, "胜率", 74, Muted, 15, true);
         Cell(header, "较实选预期", 82, Muted, 15, true);
         Divider();
-        foreach (var entry in ComparisonRows(pos))
+        void AddRow(ComparisonRow entry, bool child = false, bool last = false)
         {
-            Node parent = _comparison;
-            if (entry.Actual)
+            var line = ComparisonLine(_comparison, entry.Actual);
+            var color = entry.Played ? Mark : entry.Actual ? ResultBlue : Ink;
+            if (child)
+                Cell(line, last ? " └" : " ├", 21, Muted, 15);
+            if (entry.Branch is { Targets.Count: > 0 } branch)
             {
-                var background = new PanelContainer();
-                background.AddThemeStyleboxOverride("panel", Box(new Color("282e38"), Line, 0, 0));
-                _comparison.AddChild(background);
-                parent = background;
+                bool open = branch == expanded;
+                var toggle = Link((open ? "▾ " : "▸ ") + entry.Role,
+                    () => RefreshBranch(open ? null : branch, -1, moreOptions), entry.Played ? Mark : Muted);
+                toggle.CustomMinimumSize = new Vector2(78, 26);
+                toggle.Alignment = HorizontalAlignment.Left;
+                toggle.TooltipText = open ? "收起选牌" : "展开选牌";
+                line.AddChild(toggle);
             }
-            var line = Row(parent, 5);
-            var color = entry.Played ? Mark : Ink;
-            Cell(line, entry.Role, 78, entry.Actual ? new Color("c7d7e5") : entry.Played ? Mark : Muted, 15);
+            else
+                Cell(line, entry.Role, child ? 63 : 78, entry.Actual || entry.Played ? color : Muted, 15);
             Cell(line, entry.Label, 0, color);
-            Cell(line, WinRate(entry.Win), 74, color, right: true);
+            line.AddChild(ComparisonRate(entry.Win, color, entry.Peak));
             Cell(line, entry.Delta, 82, color, right: true);
         }
+        var rows = ComparisonRows(pos).ToList();
+        var alternatives = rows.Where(r => !r.Played && !r.Actual).ToList();
+        if (expanded != null && alternatives.Skip(2).Any(r => r.Branch == expanded))
+            moreOptions = true;
+        foreach (var entry in rows)
+        {
+            if (!moreOptions && !entry.Played && !entry.Actual && alternatives.IndexOf(entry) >= 2)
+                continue;
+            AddRow(entry);
+            if (expanded == null || entry.Branch != expanded) continue;
+            if (expanded.Conditional && expanded.Targets.FirstOrDefault(c => c.Ai) is { } continuation)
+                AddRow(new ComparisonRow("└本局分支", "按 AI 首选", continuation.Win,
+                    Relative(continuation.Win, expanded.Win), Actual: true));
+            var children = TargetRows(expanded);
+            const int pageSize = ComparisonState.PageSize;
+            var pinned = Math.Min(ComparisonState.Pinned, children.Count);
+            int others = children.Count - pinned;
+            var visible = children.Take(pinned);
+            if (page >= 0) visible = visible.Concat(children.Skip(pinned + page * pageSize).Take(pageSize));
+            var shown = visible.ToList();
+            for (int i = 0; i < shown.Count; i++) AddRow(shown[i], true, i == shown.Count - 1);
+            if (others > 0)
+            {
+                var footer = Row(_comparison, 9);
+                footer.AddChild(Link(page < 0 ? $"　另 {others} 张 ▾" : "　收起 ▴",
+                    () => RefreshBranch(expanded, page < 0 ? 0 : -1, moreOptions), Muted));
+                if (page >= 0 && others > pageSize)
+                {
+                    var pages = (others + pageSize - 1) / pageSize;
+                    var prev = Link("上一页", () => RefreshBranch(expanded, page - 1, moreOptions), Muted);
+                    var next = Link("下一页", () => RefreshBranch(expanded, page + 1, moreOptions), Muted);
+                    prev.Disabled = page == 0;
+                    next.Disabled = page + 1 >= pages;
+                    footer.AddChild(prev);
+                    footer.AddChild(Label($"{page + 1}/{pages}", 15, Muted));
+                    footer.AddChild(next);
+                }
+            }
+            if (expanded.Conditional)
+                _comparison.AddChild(Label("选牌按当时可见局面另算，分支与预期的差值不计入损失。", 14, Muted, wrap: true));
+            if (expanded.TargetComparison is "uncertain" or "conservative")
+                _comparison.AddChild(Label("目标优劣尚未完全确定，操作预期按 AI 首选计算。", 14, Muted, wrap: true));
+        }
+        if (alternatives.Count > 2)
+            _comparison.AddChild(Link(moreOptions ? "收起其他操作 ▴" : $"其他操作 · 另 {alternatives.Count - 2} 项 ▾",
+                () => RefreshBranch(moreOptions ? pos.PlayedOperation : expanded,
+                    moreOptions ? -1 : page, !moreOptions), Muted));
         Divider();
         var samples = pos.ChoiceResults[0].ReplaySamples;
-        var note = samples > 0 ? $"每项模拟 {samples} 次  ·  " : "";
-        _comparison.AddChild(Label(note + "差值单位为百分点", 15, Muted, wrap: true));
+        // With no open branch, show coverage across the node, including unchosen actions.
+        var targetCount = expanded?.TargetCount ?? pos.ChoiceResults.Sum(c => c.TargetCount);
+        var evaluated = expanded?.Targets.Count ?? pos.ChoiceResults.Sum(c => c.Targets.Count);
+        var note = targetCount > 0 ? $"已评估 {evaluated} / {targetCount} 个目标  ·  "
+            : samples > 0 ? $"每项模拟 {samples} 次  ·  " : "";
+        var bar = Row(_comparison, 5);
+        Cell(bar, note + "差值单位为百分点", 0, Muted, 14);
+        if (original.Initial != null)
+            bar.AddChild(Link(useInitial ? "查看全部选牌结果" : "查看初版", () =>
+            {
+                _comparisonState = new(original.Id, expanded?.Action, -1, moreOptions, !useInitial);
+                ClearComparison();
+                ShowComparison(original);
+            }, Gold));
+        else if (pos.PartialTargets)
+        {
+            var deep = Button("分析全部选牌");
+            deep.TooltipText = "初版完成后，逐一评估这个节点下所有可选的单张卡牌。";
+            deep.Disabled = _report?.SavedAt.Length is not > 0;
+            deep.Pressed += () =>
+            {
+                if (_reportTask != null)
+                {
+                    _mainStatus.Text = "请等待当前分析完成，再点击「分析全部选牌」。";
+                    return;
+                }
+                StartDeepAnalysis(original);
+            };
+            bar.AddChild(deep);
+        }
+    }
+
+    private static HBoxContainer ComparisonLine(Node parent, bool actual)
+    {
+        if (actual)
+        {
+            var background = new PanelContainer();
+            background.AddThemeStyleboxOverride("panel", Box(new Color("282e38"), Line, 0, 0));
+            parent.AddChild(background);
+            parent = background;
+        }
+        return Row(parent, 5);
+    }
+
+    private Label ComparisonRate(double? win, Color color, bool peak)
+    {
+        var value = Label(WinRate(win), 16, peak ? HighestGreen : color, wrap: true);
+        value.CustomMinimumSize = new Vector2(74, 0);
+        value.HorizontalAlignment = HorizontalAlignment.Right;
+        if (peak) MarkHighest(value);
+        return value;
+    }
+
+    private static void MarkHighest(Label label)
+    {
+        label.MouseFilter = Control.MouseFilterEnum.Pass;
+        label.TooltipText = "本节点已评估操作中预计胜率最高";
+        label.Draw += () =>
+        {
+            var color = new Color("a9dfb2");
+            var width = Math.Min(label.Size.X, label.GetThemeFont("font").GetStringSize(
+                label.Text, fontSize: label.GetThemeFontSize("font_size")).X);
+            var center = new Vector2(label.Size.X - width / 2, label.Size.Y + 1);
+            var x = Vector2.Right;
+            var y = Vector2.Down;
+            label.DrawLine(center - x * width / 2, center - x * 5, color);
+            label.DrawLine(center + x * 5, center + x * width / 2, color);
+            label.DrawColoredPolygon(new[] { center - x * 3, center - y * 3, center + x * 3, center + y * 3 }, color);
+        };
     }
 
     private static IEnumerable<string> CombatDetails(Position pos)
@@ -1270,7 +1606,9 @@ internal sealed class ReviewView : IDisposable
     private static string LossText(Position pos, double loss)
     {
         var text = loss is > 0 and < 0.0001 ? "不足 0.01 个百分点" : $"{loss * 100:0.00} 个百分点";
-        return pos.Comparison == "conservative" ? text + "（保守）" : text;
+        if (pos.Comparison == "conservative" || pos.PlayedOperation?.TargetComparison == "conservative")
+            return text + "（保守）";
+        return text;
     }
 
     private static string WinRate(double? value) => value is { } win ? $"{win * 100:0.00}%" : "—";
@@ -1316,38 +1654,69 @@ internal sealed class ReviewView : IDisposable
 
     private static string ComparisonSummary(Position pos)
     {
+        var played = pos.PlayedOperation;
         var loss = pos.ChoiceLoss is { } gap ? LossText(pos, gap)
-            : pos.Comparison == "uncertain" ? "暂无法确定优劣" : "暂无完整估值";
-        return $"{WinMovement(pos)}\n选择损失  {loss}";
+            : pos.Comparison == "uncertain" || played?.TargetComparison == "uncertain" ? "暂无法确定优劣"
+            : "暂无完整估值";
+        var summary = $"{WinMovement(pos)}\n选择损失  {loss}";
+        if (played is { TargetCount: > 0 })
+        {
+            static string Amount(double? v) => v is null ? "未确定" : v is > 0 and < .0001 ? "<0.01" : $"{v * 100:0.00}";
+            var card = played.TargetComparison == "uncertain" ? "暂无法确定优劣" : Amount(played.VerifiedTargetLoss);
+            summary += $"\n操作 {Amount(pos.OperationLoss)}　·　选牌 {card}";
+        }
+        return summary;
     }
 
     private readonly record struct ComparisonRow(string Role, string Label, double? Win, string Delta,
-        bool Played = false, bool Actual = false);
+        bool Played = false, bool Actual = false, Choice? Branch = null, bool Peak = false);
+
+    private static string Relative(double? win, double? baseline)
+    {
+        if (win is null || baseline is null) return "—";
+        var diff = (win.Value - baseline.Value) * 100;
+        return Math.Abs(diff) is > 0 and < .01 ? (diff < 0 ? "降幅<0.01" : "涨幅<0.01")
+            : $"{diff:+0.00;-0.00;0.00}";
+    }
+
+    private static Choice? HighestOperation(Position pos)
+    {
+        if (pos.ChoiceResults.Count < 2 || pos.ReplayStatus.Length != 0 ||
+            pos.ChoiceResults.Any(c => c.Win is not (>= 0 and <= 1))) return null;
+        var best = pos.ChoiceResults.MaxBy(c => c.Win)!;
+        return pos.ChoiceResults.Count(c => WinRate(c.Win) == WinRate(best.Win)) == 1 ? best : null;
+    }
 
     private static IEnumerable<ComparisonRow> ComparisonRows(Position pos)
     {
-        var played = pos.ChoiceResults.FirstOrDefault(option => option.Played);
-        string Gap(double? win)
-        {
-            if (win is null || played?.Win is null)
-                return "—";
-            var diff = (win.Value - played.Win.Value) * 100;
-            return Math.Abs(diff) is > 0 and < .01 ? (diff < 0 ? "降幅<0.01" : "涨幅<0.01")
-                : $"{diff:+0.00;-0.00;0.00}";
-        }
-
+        var played = pos.PlayedOperation;
+        var peak = HighestOperation(pos);
         if (played != null)
         {
-            yield return new("实选预期", played.DisplayLabel, played.Win, "—", Played: true);
+            yield return new(played.Targets.Count > 0 ? "实选" : "实选预期", played.DisplayLabel,
+                played.Win, "—", Played: true, Branch: played, Peak: played == peak);
+            var baseline = played.Targets.FirstOrDefault(t => t.Played)?.Win ?? played.Win;
             if (pos.ReviewKind == "choice" && pos.Pwin.HasValue &&
-                (!played.Win.HasValue || WinRate(played.Win) != WinRate(pos.Pwin)))
+                (!baseline.HasValue || WinRate(baseline) != WinRate(pos.Pwin)))
             {
                 var result = pos.RewardsLabel.Length > 0 ? pos.RewardsLabel : string.Join("、", pos.Effects);
-                yield return new("└实际结果", result.Length > 0 ? result : "本局结算", pos.Pwin, Gap(pos.Pwin), Actual: true);
+                yield return new("└实际结果", result.Length > 0 ? result : "本局结算", pos.Pwin,
+                    Relative(pos.Pwin, baseline), Actual: true);
             }
         }
         foreach (var option in pos.ChoiceResults.Where(c => !c.Played).OrderByDescending(c => c.Win))
-            yield return new("备选预期", option.DisplayLabel, option.Win, Gap(option.Win));
+            yield return new(option.Targets.Count > 0 ? "备选" : "备选预期", option.DisplayLabel,
+                option.Win, Relative(option.Win, played?.Win), Branch: option, Peak: option == peak);
+    }
+
+    private static List<ComparisonRow> TargetRows(Choice option)
+    {
+        var actual = option.Targets.FirstOrDefault(t => t.Played);
+        return option.Targets.OrderByDescending(t => t.Played).ThenByDescending(t => t.Ai)
+            .ThenByDescending(t => t.Win).Select(t => new ComparisonRow(
+                t.Played ? "实选" : t.Ai ? "AI 首选" : "备选",
+                t.Played && t.Ai ? t.Label + " · AI 首选" : t.Label, t.Win,
+                t.Played ? "—" : Relative(t.Win, actual?.Win), t.Played)).ToList();
     }
 
     private static string? GapBetween(Position before, Position after)
@@ -1611,11 +1980,12 @@ internal sealed class Position
     [JsonIgnore] public bool IsChoice => ReviewKind is "choice" or "route";
 
     // Null means the comparison is unavailable. A verified tie or best play has zero loss.
-    [JsonIgnore] public double? ChoiceLoss
+    [JsonIgnore] public double? OperationLoss
     {
         get
         {
-            if (!IsChoice || ReplayStatus.Length != 0 || ChoiceResults.Count < 2 ||
+            if (!IsChoice || ReplayStatus.Length != 0 || ChoiceResults.Count == 0 ||
+                (ChoiceResults.Count == 1 && ChoiceResults[0].Targets.Count == 0) ||
                 ReviewBefore is not (>= 0 and <= 1) || Pwin is not (>= 0 and <= 1))
                 return null;
             if (ReviewKind == "choice" && (Comparison is not ("stable" or "conservative") || ChoiceResults[0].ReplaySamples <= 0 ||
@@ -1639,6 +2009,36 @@ internal sealed class Position
                     ConservativeLoss.Value <= best - played.Value + 1e-12 ? ConservativeLoss : null;
             return best - played;
         }
+    }
+
+    [JsonPropertyName("initial")] public Position? Initial { get; set; }
+    [JsonIgnore] public bool PartialTargets => ChoiceResults.Any(c => c.TargetCount > c.Targets.Count);
+    [JsonIgnore] public Choice? PlayedOperation => ChoiceResults.FirstOrDefault(c => c.Played);
+    [JsonIgnore] public double? ChoiceLoss
+    {
+        get
+        {
+            if (OperationLoss is not { } operation || PlayedOperation is not { } played)
+                return null;
+            if (played.TargetCount == 0)
+                return operation;
+            if (!played.ValidTargets)
+                return null;
+            // Keep an established operation loss even when the target ranking is unresolved.
+            if (played.TargetComparison == "uncertain")
+                return operation > 0 ? operation : null;
+            return played.VerifiedTargetLoss is { } target ? operation + target : null;
+        }
+    }
+
+    public Position InitialView()
+    {
+        if (Initial is null) return this;
+        var view = (Position)MemberwiseClone();
+        view.ChoiceResults = Initial.ChoiceResults;
+        view.Comparison = Initial.Comparison;
+        view.ConservativeLoss = Initial.ConservativeLoss;
+        return view;
     }
 
     public static IEnumerable<Position> OrderChoices(IEnumerable<Position> points, ReviewOrder order)
@@ -1704,12 +2104,68 @@ internal sealed class Battle
     public double? Actual { get; set; }
 }
 
+// Preview updates deserialize fresh Choice objects and can reorder them by win rate.
+// No state means "open the played operation"; a null action explicitly closes it.
+internal sealed record ComparisonState(string Node, int? Action, int Page, bool MoreOptions, bool UseInitial)
+{
+    public const int PageSize = 5, Pinned = 3;
+
+    public static (Position Position, Choice? Expanded, int Page, bool MoreOptions, bool UseInitial)
+        Resolve(Position original, ComparisonState? state)
+    {
+        if (state?.Node != original.Id) state = null;
+        bool initial = state?.UseInitial == true && original.Initial != null;
+        var pos = initial ? original.InitialView() : original;
+        var expanded = state is null ? pos.PlayedOperation :
+            state.Action is int key ? pos.ChoiceResults.FirstOrDefault(c => c.Action == key) : null;
+        if (expanded?.Targets.Count is not > 0) expanded = null;
+        int others = (expanded?.Targets.Count ?? 0) - Pinned;
+        int page = others > 0 ? Math.Clamp(state?.Page ?? -1, -1, (others - 1) / PageSize) : -1;
+        return (pos, expanded, page, state?.MoreOptions ?? false, initial);
+    }
+}
+
 internal sealed class Choice
 {
+    public int? Action { get; set; }
     public string Label { get; set; } = "";
     public double? Prob { get; set; }
     public double? Win { get; set; }
     public bool Played { get; set; }
+    public bool Ai { get; set; }
+    public List<Choice> Targets { get; set; } = new();
+    [JsonPropertyName("target_count")] public int TargetCount { get; set; }
+    [JsonPropertyName("target_comparison")] public string TargetComparison { get; set; } = "";
+    [JsonPropertyName("target_loss")] public double? TargetLoss { get; set; }
+    public bool Conditional { get; set; }
+    [JsonIgnore] public bool ValidTargets => Targets.Count > 0 && Targets.Count <= TargetCount &&
+        Targets.Count(t => t.Played) == (Played ? 1 : 0) && Targets.Count(t => t.Ai) == 1 &&
+        Targets.All(t => t.Win is >= 0 and <= 1 && t.ReplaySamples > 0 && t.ReplaySamples == Targets[0].ReplaySamples);
+    [JsonIgnore] public double? VerifiedTargetLoss
+    {
+        get
+        {
+            if (!Played || !ValidTargets)
+                return null;
+            var best = Targets.Max(t => t.Win!.Value);
+            if (!Conditional && (Win is null || Math.Abs(best - Win.Value) > 1e-12))
+                return null;
+            // A single evaluated card is both the actual and AI pick. Its gap within
+            // this set is zero, while the report keeps the original sampling status.
+            if (TargetComparison == "uncompared")
+                return Targets.Count == 1 && TargetCount > 1 && TargetLoss is null &&
+                    (Conditional || Targets[0].ReplaySamples == ReplaySamples) ? 0 : null;
+            if (TargetLoss is not (>= 0 and <= 1))
+                return null;
+            var gap = best - Targets.Single(t => t.Played).Win!.Value;
+            return TargetComparison switch
+            {
+                "stable" when Math.Abs(gap - TargetLoss.Value) <= 1e-12 => TargetLoss,
+                "conservative" when TargetLoss > 0 && TargetLoss <= gap + 1e-12 => TargetLoss,
+                _ => null
+            };
+        }
+    }
     [JsonPropertyName("replay_samples")] public int ReplaySamples { get; set; }
     [JsonPropertyName("gold_gain")] public int? GoldGain { get; set; }
     [JsonIgnore] public string DisplayLabel => GoldGain > 0 ? $"{Label}（+{GoldGain}金）" : Label;

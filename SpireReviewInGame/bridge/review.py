@@ -578,7 +578,7 @@ def branch_label(frame, index, schema, vocab, names):
     return events.get(key, asset_name(key))
 
 
-def branch_waits(before, picked, following, backend):
+def branch_waits(before, picked, following, backend, recording_vocab=None):
     from branch_frames import same_room
 
     s = backend.schema
@@ -589,7 +589,14 @@ def branch_waits(before, picked, following, backend):
     if following.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM, s.Kind.BUNDLE, s.Kind.CARD_REWARD):
         return True
     if before.kind == s.Kind.EVENT and following.kind == s.Kind.REWARD:
-        return backend.vocab().name("event", before.gvals[s.G.EVENT_ID]) == "THE_LEGENDS_WERE_TRUE"
+        # Flow discovery precedes the first inference of a new worker. Read
+        # the installed Advisor vocabulary already used to decode the recording.
+        vocab = backend.vocab()
+        if vocab is None:
+            vocab = recording_vocab
+        if vocab is None:
+            raise ValueError("缺少识别事件奖励所需的 Advisor 词表")
+        return vocab.name("event", before.gvals[s.G.EVENT_ID]) == "THE_LEGENDS_WERE_TRUE"
     return False
 
 
@@ -603,9 +610,22 @@ def capture_branch_context(backend, session):
     return context
 
 
+def room_choice_actions(frame, schema):
+    if frame.kind in (schema.Kind.CARD_REWARD, schema.Kind.BUNDLE):
+        return card_reward_options(frame, schema)
+    verbs = {schema.Verb.CHOOSE_OPTION, schema.Verb.PICK_OFFER_CARD}
+    if frame.kind == schema.Kind.SHOP:
+        verbs.add(schema.Verb.PROCEED)
+    return [i for i, action in enumerate(frame.table(schema.Table.ACTIONS))
+            if action[schema.ActionCol.VERB] in verbs]
+
+
 def iter_choice_scores(backend, pending, following, session, serial, expected, replay=None, folder=None, entries=(), logs=None):
     observed = pending[3]
     if replay is None:
+        # An immediate forced continuation has neither an alternative nor a target menu.
+        if serial == observed["serial"] + 1 and len(room_choice_actions(pending[0], backend.schema)) < 2:
+            return []
         observed["replay_status"] = "缺少可验证的房间重放，备选未估值"
         return []
     try:
@@ -815,7 +835,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                                           ledger=ledger, vocab=ledger_vocab))
         previews = reward_previews([(serial, frame, chosen) for serial, _, _, frame, _, chosen in records], schema)
         flows = resolve_choices(records, schema,
-                                lambda before, picked, after: branch_waits(before, picked, after, backend), previews)
+                                lambda before, picked, after: branch_waits(before, picked, after, backend, ledger_vocab),
+                                previews)
         previous = -1
         pending_by_end = defaultdict(list)
         for pos, (serial, kind, automatic, frame, actual, chosen) in enumerate(records):
@@ -1123,7 +1144,25 @@ def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None,
                            ledger.labels(game_choice_titles(mod.parent.parent) if mod else {}))
 
 
-def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log=()):
+def alternative_warning(points, finished_sources=None):
+    """Count only final-path decisions, never their room anchors or in-flight jobs."""
+    failures = {}
+    for point in points:
+        if point.get("review_kind") not in ("choice", "route"):
+            continue
+        source = point["review_source"]
+        if finished_sources is not None and source not in finished_sources:
+            continue
+        choices = point["choice_results"]
+        if point.get("replay_status") or (len(choices) > 1 and any(c.get("win") is None for c in choices)):
+            failures[source] = point["floor"]
+    if failures:
+        return (f"{len(failures)} 个选择的备选估值不完整，最早在第 {min(failures.values())} 层。"
+                "这些选择未计入损失排行。")
+    return ""
+
+
+def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log=(), *, finished_sources=None):
     from review_nodes import timeline as review_timeline
 
     warnings = list(warnings)
@@ -1159,6 +1198,8 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
     if revisited:
         floors = "、".join(map(str, revisited))
         warnings.insert(0, f"第 {floors} 层房间重新进入，已按最后一次选择计入。")
+    if summary := alternative_warning(points, finished_sources):
+        warnings.insert(0, summary)
     when = run.get("start_time")
     stamp = dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M") if isinstance(when, (int, float)) else run_path.stem
     return dict(

@@ -3,6 +3,8 @@
 /obj/
 /build/
 /dist/
+/DEVELOPMENT.local.md
+/PROJECT_REVIEW_*.md
 /**/__pycache__/
 .env
 *.pyc
@@ -13,6 +15,7 @@
 *.safetensors
 *.zip
 *.save
+*.mcr
 *.jsonl
 *.log
 python.path

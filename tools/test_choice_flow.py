@@ -78,6 +78,18 @@ def scan(records, *, inference=True, deferred=False, route_picks=None):
     return rows, scheduled, errors
 
 
+class FirstEventTests(unittest.TestCase):
+    def test_reward_before_model_initialization_uses_recording_vocab(self):
+        before = record(1, "EVENT", "first", "CHOOSE_OPTION")[3]
+        after = record(2, "REWARD", "reward", "PROCEED")[3]
+        vocab = SimpleNamespace(name=lambda category, key: "THE_LEGENDS_WERE_TRUE")
+        self.assertTrue(review.branch_waits(before, 0, after, Backend(), vocab))
+        vocab.name = lambda category, key: "OTHER_EVENT"
+        self.assertFalse(review.branch_waits(before, 0, after, Backend(), vocab))
+        with self.assertRaisesRegex(ValueError, "词表"):
+            review.branch_waits(before, 0, after, Backend())
+
+
 class RouteTests(unittest.TestCase):
     def branch(self, chosen=-1, end=2):
         start = record(1, "MAP", "map", "TRAVEL", floor=9)
@@ -147,6 +159,14 @@ class RouteTests(unittest.TestCase):
 
 
 class ChoiceFlowTests(unittest.TestCase):
+    def test_forced_event_does_not_report_a_missing_alternative(self):
+        before = record(1, "EVENT", "entry")[3]
+        after = record(2, "MAP", "exit")[3]
+        source = {"serial": 1}
+        work = review.iter_choice_scores(Backend(), (before, 0, {}, source, None), after, "a", 2, "DEFECT")
+        self.assertEqual(review.finish_scores(work), [])
+        self.assertNotIn("replay_status", source)
+
     def test_cancel_then_rest_in_preview_sync_and_progressive_analysis(self):
         records = [record(1, 'REST', 'start'), record(2, 'CARDSELECT', 'menu', 'CANCEL'),
                    record(3, 'REST', 'start'), record(4, 'REST', 'healed', 'PROCEED')]

@@ -2,7 +2,7 @@
 
 **按自己的思路打完一局，再用 AI 复盘。** 尖塔复盘是《杀戮尖塔 2》的游戏内 Mod，让你保留自己探索、判断和做决定的乐趣，同时在打完后学习 AI 怎么处理同样的局面。
 
-**当前版本 `v0.11.0`** · Windows x64 · 游戏 `v0.115.0` · SpireAdvisor `1.9.0`
+**当前正式版 `v0.11.0`** · Windows x64 · 游戏 `v0.115.0` · SpireAdvisor `1.9.0`
 
 ## 为什么做这个 Mod
 
@@ -78,6 +78,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/h
 - `tools/package_windows.py` 用于生成 Windows 安装 ZIP。
 - [设计准则](DESIGN.md) 说明取舍：录制数据只是测试样本，能力优先做成通用机制。
 
-项目在 `main` 分支维护。每个版本单独打标签并发布安装包，包内版本号从 Mod 清单读取。[构建说明](BUILDING.md) · [更新记录](CHANGELOG.md)
+### 参与开发
+
+`main` 保留稳定版本，日常开发和功能整合在 `dev` 进行。请从最新的 `dev` 创建功能分支，完成后向 `dev` 提交 PR，并说明改动内容和测试结果。
+
+[构建说明](BUILDING.md) · [测试说明](PERFORMANCE.md) · [更新记录](CHANGELOG.md)
+
+## 开源许可
 
 项目采用 MIT 许可证。离线房间模拟基于 SpireNet v2.2，随包的 SpireHost 更新了观测编码，以匹配 SpireAdvisor 1.9.0。相关 MIT 许可随源码和安装包分发。[项目许可证](LICENSE) · [SpireNet 许可证](third_party/SpireNet-LICENSE.txt) · [SpireAdvisor 许可证](third_party/SpireAdvisor-LICENSE.txt)
