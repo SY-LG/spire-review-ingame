@@ -312,7 +312,7 @@ internal sealed class ReviewView : IDisposable
     private static readonly Color Gold = new("dfbd79"), Ink = new("e9e1cd"), Muted = new("b3ad9d"),
         Line = new("595046"), Panel = new("171a21"), Inner = new("20242d"), Mark = new("edd39c"),
         Red = new("f2a18d"), Green = new("a9cfac"),
-        ResultBlue = new("c7d7e5"), HighestGreen = new("b3e1bc");
+        ResultBlue = new("c7d7e5"), HighestGreen = new("b3e1bc"), AiPurple = new("c7a2ff");
     private readonly SceneTree _tree;
     private readonly ReviewWorker _worker;
     private readonly ReplayCheckpointRecorder? _checkpoints;
@@ -349,6 +349,7 @@ internal sealed class ReviewView : IDisposable
     private readonly HashSet<string> _scope = new(ScopeOptions.Select(option => option.Category));
     private readonly List<Button> _tabs = new();
     private readonly Font _font;
+    private const string AiSuffix = " - AI一选";
     private Task<RunIndex>? _listTask;
     private Task<Report>? _reportTask;
     private RunChoice? _analysisRun;
@@ -454,10 +455,21 @@ internal sealed class ReviewView : IDisposable
         _analyze.SizeFlagsHorizontal = _reanalyze.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         reviewActions.AddChild(_analyze);
         reviewActions.AddChild(_reanalyze);
+        // A shorter disabled style enlarges the list and moves its last rows between clicks.
+        foreach (var button in new[] { _refresh, _analyze, _reanalyze })
+            button.CustomMinimumSize = new Vector2(button.CustomMinimumSize.X, button.GetCombinedMinimumSize().Y);
         _analyze.Pressed += () => Analyze();
         _reanalyze.Pressed += () => Analyze(refresh: true);
 
-        var main = Vertical(columns, 10);
+        // Keep the report's minimum height independent of the run list on short windows.
+        var reportArea = new ScrollContainer
+        {
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            SizeFlagsVertical = Control.SizeFlags.ExpandFill
+        };
+        columns.AddChild(reportArea);
+        var main = Vertical(reportArea, 10);
         main.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         main.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
         _headline = Label("选择一局开始复盘", 25, Gold);
@@ -470,6 +482,14 @@ internal sealed class ReviewView : IDisposable
         _notes = Label("", 15, Mark, wrap: true);
         _notes.Visible = false;
         main.AddChild(_notes);
+        // Hidden labels miss VBox layout. Give them the actual wrap width before first display.
+        main.Resized += () =>
+        {
+            if (!_backgroundStatus.Visible)
+                _backgroundStatus.Size = new Vector2(main.Size.X, 0);
+            if (!_notes.Visible)
+                _notes.Size = new Vector2(main.Size.X, 0);
+        };
 
         var tabs = Row(main, 8);
         foreach (var (label, tab) in new (string, Tab)[]
@@ -742,7 +762,7 @@ internal sealed class ReviewView : IDisposable
             question.AddThemeFontSizeOverride("font_size", 17);
             body.AddChild(question);
             var answer = Vertical(body, 10);
-            var text = Label("A：" + item.Answer, 17, item.Example == ReviewHelp.Illustration.AiWeight ? Mark : Ink, wrap: true);
+            var text = Label("A：" + item.Answer, 17, Ink, wrap: true);
             text.AddThemeConstantOverride("line_spacing", 3);
             answer.AddChild(text);
             if (item.Example == ReviewHelp.Illustration.AiWeight) AddWeightExample(answer);
@@ -783,7 +803,6 @@ internal sealed class ReviewView : IDisposable
 
     private void AddWeightExample(Node answer)
     {
-        answer.AddChild(Label(ReviewHelp.WeightExplanation, 17, Ink, wrap: true));
         answer.AddChild(Label(ReviewHelp.WeightExample, 17, Ink, wrap: true));
         var table = Vertical(Surface(answer, 0), 4);
         AddExampleRow(table, ("选项", Muted), ("AI 权重", Muted), ("预计胜率", Muted));
@@ -810,12 +829,14 @@ internal sealed class ReviewView : IDisposable
     private void AddComparisonLegend(Node answer)
     {
         var examples = Vertical(Surface(answer, 0), 9);
+        var roleWidth = Math.Max(94f, Mathf.Ceil(_font.GetStringSize(
+            ReviewHelp.Recommended.Role + AiSuffix, fontSize: 16).X) + 4);
         void Example((string Role, double Win, string Meaning) sample, Color color,
-            bool actual = false, bool peak = false)
+            bool actual = false, bool peak = false, bool ai = false)
         {
             var row = ComparisonLine(examples, actual);
-            var role = Label(sample.Role, 16, color);
-            role.CustomMinimumSize = new Vector2(94, 0);
+            Control role = ai ? AiLabel(sample.Role, color, child: false) : Label(sample.Role, 16, color);
+            role.CustomMinimumSize = new Vector2(roleWidth, 0);
             row.AddChild(role);
             row.AddChild(ComparisonRate(sample.Win, color, peak));
             var meaning = Label(sample.Meaning, 16, Ink, wrap: true);
@@ -826,6 +847,7 @@ internal sealed class ReviewView : IDisposable
         Example(ReviewHelp.Played, Mark);
         Example(ReviewHelp.Actual, ResultBlue, actual: true);
         Example(ReviewHelp.Best, Muted, peak: true);
+        Example(ReviewHelp.Recommended, Ink, ai: true);
         var actualRole = $"[color=#{ResultBlue.ToHtml(false)}]{ReviewHelp.Actual.Role}[/color]";
         var note = new RichTextLabel
         {
@@ -899,7 +921,7 @@ internal sealed class ReviewView : IDisposable
     {
         if (SelectedRun is not { } run || _listTask is not null)
             return;
-        if (_reviewedRun == run.Path && (_report is not null || _readTask is not null))
+        if (_reviewedRun == run.Path && (_report is not null || _readTask is not null || _analysisRun?.Path == run.Path))
             return;
         _reviewedRun = run.Path;
         _readTask = null;
@@ -1404,7 +1426,7 @@ internal sealed class ReviewView : IDisposable
         });
         Divider();
         var header = Row(_comparison, 5);
-        Label Cell(HBoxContainer row, string text, int width, Color color, int size = 16, bool right = false)
+        Label Cell(BoxContainer row, string text, int width, Color color, int size = 16, bool right = false)
         {
             var label = Label(text, size, color, wrap: true);
             if (width == 0)
@@ -1427,6 +1449,18 @@ internal sealed class ReviewView : IDisposable
             var color = entry.Played ? Mark : entry.Actual ? ResultBlue : Ink;
             if (child)
                 Cell(line, last ? " └" : " ├", 21, Muted, 15);
+            // Keep the role and name on separate lines if the fixed rate columns
+            // would leave less than a few characters for the name and AI suffix.
+            var description = new BoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            description.Resized += () =>
+            {
+                bool stack = line.Size.X < 360;
+                if (stack == description.Vertical) return;
+                description.Vertical = stack;
+                description.AddThemeConstantOverride("separation", stack ? 0 : 5);
+            };
+            description.AddThemeConstantOverride("separation", 5);
+            line.AddChild(description);
             if (entry.Branch is { Targets.Count: > 0 } branch)
             {
                 bool open = branch == expanded;
@@ -1435,27 +1469,34 @@ internal sealed class ReviewView : IDisposable
                 toggle.CustomMinimumSize = new Vector2(78, 26);
                 toggle.Alignment = HorizontalAlignment.Left;
                 toggle.TooltipText = open ? "收起选牌" : "展开选牌";
-                line.AddChild(toggle);
+                description.AddChild(toggle);
             }
             else
-                Cell(line, entry.Role, child ? 63 : 78, entry.Actual || entry.Played ? color : Muted, 15);
-            Cell(line, entry.Label, 0, color);
-            line.AddChild(ComparisonRate(entry.Win, color, entry.Peak));
+                Cell(description, entry.Role, child ? 63 : 78, entry.Actual || entry.Played ? color : Muted, 15);
+            if (entry.Ai)
+            {
+                var name = AiLabel(entry.Label, color, child);
+                name.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+                description.AddChild(name);
+            }
+            else
+                Cell(description, entry.Label, 0, color);
+            line.AddChild(ComparisonRate(entry.Win, color, entry.Peak, child));
             Cell(line, entry.Delta, 82, color, right: true);
         }
         var rows = ComparisonRows(pos).ToList();
-        var alternatives = rows.Where(r => !r.Played && !r.Actual).ToList();
-        if (expanded != null && alternatives.Skip(2).Any(r => r.Branch == expanded))
+        var hidden = FoldedAlternatives(rows);
+        if (expanded != null && hidden.Any(r => r.Branch == expanded))
             moreOptions = true;
         foreach (var entry in rows)
         {
-            if (!moreOptions && !entry.Played && !entry.Actual && alternatives.IndexOf(entry) >= 2)
+            if (!moreOptions && hidden.Contains(entry))
                 continue;
-            AddRow(entry);
-            if (expanded == null || entry.Branch != expanded) continue;
-            if (expanded.Conditional && expanded.Targets.FirstOrDefault(c => c.Ai) is { } continuation)
-                AddRow(new ComparisonRow("└本局分支", "按 AI 首选", continuation.Win,
-                    Relative(continuation.Win, expanded.Win), Actual: true));
+            if (expanded == null || entry.Branch != expanded)
+            {
+                AddRow(entry);
+                continue;
+            }
             var children = TargetRows(expanded);
             const int pageSize = ComparisonState.PageSize;
             var pinned = Math.Min(ComparisonState.Pinned, children.Count);
@@ -1463,6 +1504,11 @@ internal sealed class ReviewView : IDisposable
             var visible = children.Take(pinned);
             if (page >= 0) visible = visible.Concat(children.Skip(pinned + page * pageSize).Take(pageSize));
             var shown = visible.ToList();
+            // Keep the operation pinned when folding, but mark only the deepest visible recommendation.
+            AddRow(shown.Any(t => t.Ai) ? entry with { Ai = false } : entry);
+            if (expanded.Conditional && expanded.Targets.FirstOrDefault(c => c.Ai) is { } continuation)
+                AddRow(new ComparisonRow("└本局分支", "按 AI 首选", continuation.Win,
+                    Relative(continuation.Win, expanded.Win), Actual: true));
             for (int i = 0; i < shown.Count; i++) AddRow(shown[i], true, i == shown.Count - 1);
             if (others > 0)
             {
@@ -1486,8 +1532,8 @@ internal sealed class ReviewView : IDisposable
             if (expanded.TargetComparison is "uncertain" or "conservative")
                 _comparison.AddChild(Label("目标优劣尚未完全确定，操作预期按 AI 首选计算。", 14, Muted, wrap: true));
         }
-        if (alternatives.Count > 2)
-            _comparison.AddChild(Link(moreOptions ? "收起其他操作 ▴" : $"其他操作 · 另 {alternatives.Count - 2} 项 ▾",
+        if (hidden.Count > 0)
+            _comparison.AddChild(Link(moreOptions ? "收起其他操作 ▴" : $"其他操作 · 另 {hidden.Count} 项 ▾",
                 () => RefreshBranch(moreOptions ? pos.PlayedOperation : expanded,
                     moreOptions ? -1 : page, !moreOptions), Muted));
         Divider();
@@ -1536,19 +1582,38 @@ internal sealed class ReviewView : IDisposable
         return Row(parent, 5);
     }
 
-    private Label ComparisonRate(double? win, Color color, bool peak)
+    private RichTextLabel AiLabel(string text, Color color, bool child)
+    {
+        var label = new RichTextLabel
+        {
+            FitContent = true, ScrollActive = false, AutowrapMode = TextServer.AutowrapMode.WordSmart,
+            SizeFlagsVertical = Control.SizeFlags.ShrinkCenter, MouseFilter = Control.MouseFilterEnum.Pass,
+            TooltipText = child ? "在这个操作的可选卡牌中，AI 最推荐这张牌" : "当前这一步 AI 策略权重最高的操作"
+        };
+        label.AddThemeFontOverride("normal_font", _font);
+        label.AddThemeFontSizeOverride("normal_font_size", 16);
+        label.AddThemeColorOverride("default_color", color);
+        // Keep names literal, even if an option contains markup-like characters.
+        label.AddText(text);
+        label.PushColor(AiPurple);
+        label.AddText(AiSuffix);
+        label.Pop();
+        return label;
+    }
+
+    private Label ComparisonRate(double? win, Color color, bool peak, bool child = false)
     {
         var value = Label(WinRate(win), 16, peak ? HighestGreen : color, wrap: true);
         value.CustomMinimumSize = new Vector2(74, 0);
         value.HorizontalAlignment = HorizontalAlignment.Right;
-        if (peak) MarkHighest(value);
+        if (peak) MarkHighest(value, child);
         return value;
     }
 
-    private static void MarkHighest(Label label)
+    private static void MarkHighest(Label label, bool child)
     {
         label.MouseFilter = Control.MouseFilterEnum.Pass;
-        label.TooltipText = "本节点已评估操作中预计胜率最高";
+        label.TooltipText = child ? "在这个操作的可选卡牌中预计胜率最高" : "本节点已评估操作中预计胜率最高";
         label.Draw += () =>
         {
             var color = new Color("a9dfb2");
@@ -1669,7 +1734,10 @@ internal sealed class ReviewView : IDisposable
     }
 
     private readonly record struct ComparisonRow(string Role, string Label, double? Win, string Delta,
-        bool Played = false, bool Actual = false, Choice? Branch = null, bool Peak = false);
+        bool Played = false, bool Actual = false, Choice? Branch = null, bool Peak = false, bool Ai = false);
+
+    private static HashSet<ComparisonRow> FoldedAlternatives(IEnumerable<ComparisonRow> rows) =>
+        rows.Where(r => !r.Played && !r.Actual).Skip(2).Where(r => !r.Ai).ToHashSet();
 
     private static string Relative(double? win, double? baseline)
     {
@@ -1679,22 +1747,21 @@ internal sealed class ReviewView : IDisposable
             : $"{diff:+0.00;-0.00;0.00}";
     }
 
-    private static Choice? HighestOperation(Position pos)
+    private static Choice? UniqueHighest(List<Choice> choices)
     {
-        if (pos.ChoiceResults.Count < 2 || pos.ReplayStatus.Length != 0 ||
-            pos.ChoiceResults.Any(c => c.Win is not (>= 0 and <= 1))) return null;
-        var best = pos.ChoiceResults.MaxBy(c => c.Win)!;
-        return pos.ChoiceResults.Count(c => WinRate(c.Win) == WinRate(best.Win)) == 1 ? best : null;
+        if (choices.Count < 2 || choices.Any(c => c.Win is not (>= 0 and <= 1))) return null;
+        var best = choices.MaxBy(c => c.Win)!;
+        return choices.Count(c => WinRate(c.Win) == WinRate(best.Win)) == 1 ? best : null;
     }
 
     private static IEnumerable<ComparisonRow> ComparisonRows(Position pos)
     {
         var played = pos.PlayedOperation;
-        var peak = HighestOperation(pos);
+        var peak = pos.ReplayStatus.Length == 0 ? UniqueHighest(pos.ChoiceResults) : null;
         if (played != null)
         {
             yield return new(played.Targets.Count > 0 ? "实选" : "实选预期", played.DisplayLabel,
-                played.Win, "—", Played: true, Branch: played, Peak: played == peak);
+                played.Win, "—", Played: true, Branch: played, Peak: played == peak, Ai: played.Ai);
             var baseline = played.Targets.FirstOrDefault(t => t.Played)?.Win ?? played.Win;
             if (pos.ReviewKind == "choice" && pos.Pwin.HasValue &&
                 (!baseline.HasValue || WinRate(baseline) != WinRate(pos.Pwin)))
@@ -1706,17 +1773,19 @@ internal sealed class ReviewView : IDisposable
         }
         foreach (var option in pos.ChoiceResults.Where(c => !c.Played).OrderByDescending(c => c.Win))
             yield return new(option.Targets.Count > 0 ? "备选" : "备选预期", option.DisplayLabel,
-                option.Win, Relative(option.Win, played?.Win), Branch: option, Peak: option == peak);
+                option.Win, Relative(option.Win, played?.Win), Branch: option, Peak: option == peak, Ai: option.Ai);
     }
 
     private static List<ComparisonRow> TargetRows(Choice option)
     {
         var actual = option.Targets.FirstOrDefault(t => t.Played);
+        var markTarget = option.Ai && option.Targets.Count(t => t.Ai) == 1;
+        var peak = option.TargetComparison == "stable" && option.Targets.Count == option.TargetCount &&
+            option.ValidTargets ? UniqueHighest(option.Targets) : null;
         return option.Targets.OrderByDescending(t => t.Played).ThenByDescending(t => t.Ai)
             .ThenByDescending(t => t.Win).Select(t => new ComparisonRow(
-                t.Played ? "实选" : t.Ai ? "AI 首选" : "备选",
-                t.Played && t.Ai ? t.Label + " · AI 首选" : t.Label, t.Win,
-                t.Played ? "—" : Relative(t.Win, actual?.Win), t.Played)).ToList();
+                t.Played ? "实选" : "备选", t.Label, t.Win,
+                t.Played ? "—" : Relative(t.Win, actual?.Win), t.Played, Peak: t == peak, Ai: markTarget && t.Ai)).ToList();
     }
 
     private static string? GapBetween(Position before, Position after)

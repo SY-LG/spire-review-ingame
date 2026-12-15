@@ -87,6 +87,9 @@ class ViewTests {
     }
     public static void Run() {
         var v = Setup();
+        v.Browse();
+        Check(v._readTask is null && v._worker.Starts == 1 && v._mainStatus.Text == "正在分析这局…",
+            "double-clicking an active run does not reopen it before its first preview");
         var b = new Report { Title = "B saved" };
         v._saved["B"] = b;
         v._selectedRun = 1; v.Browse();
@@ -262,7 +265,40 @@ class DetailTests {
         ViewTests.Check(ComparisonRows(fire).Count()==2 && ComparisonRows(fire).Last().Peak &&
             !ComparisonRows(fire).First().Peak && TargetRows(smith).Last().Delta=="+0.22" &&
             !TargetRows(smith).Any(c => c.Peak) && ComparisonRows(fire).Last().Delta=="+0.17",
-            "different operation and target baselines, only the operation can carry a diamond");
+            "different baselines, partial targets have no diamond");
+        var shopEntry = ChoicePoint("充电", .9091, .9087, .9101);
+        shopEntry.ChoiceResults[0].Ai = true;
+        var removal = new Choice { Label="移除卡牌", Win=.9016, TargetCount=2, TargetComparison="stable",
+            Targets=new(){new Choice{Label="双重释放",Win=.9016,Ai=true,ReplaySamples=4},
+                          new Choice{Label="打击",Win=.8991,ReplaySamples=4}} };
+        shopEntry.ChoiceResults.Add(removal);
+        var entryRows = ComparisonRows(shopEntry).ToList();
+        ViewTests.Check(entryRows.Single(r=>r.Ai).Played && !entryRows.Single(r=>r.Peak).Ai &&
+            !entryRows.Last().Ai && !TargetRows(removal).Any(t=>t.Ai) &&
+            TargetRows(removal).First() is {Peak:true, Role:"备选", Label:"双重释放"},
+            "a different shop operation keeps its card peak without showing a second recommendation");
+        shopEntry.ChoiceResults[0].Ai = false;
+        removal.Ai = true;
+        ViewTests.Check(TargetRows(removal).Single(t=>t.Ai) is {Peak:true, Played:false, Label:"双重释放"},
+            "the recommended operation can pass its marker to its unique preferred card");
+        removal.Targets[1].Ai = true;
+        ViewTests.Check(!TargetRows(removal).Any(t=>t.Ai), "ambiguous targets cannot take the operation marker");
+        removal.Targets[1].Ai = false;
+        removal.Played = removal.Targets[0].Played = true;
+        removal.Targets[1].Win = .9016;
+        ViewTests.Check(TargetRows(removal).First() is {Ai:true, Played:true, Peak:false, Role:"实选", Label:"双重释放"},
+            "played policy target retains its role and a tie has no diamond");
+        removal.Ai = false;
+        removal.Played = removal.Targets[0].Played = false;
+        shopEntry.ChoiceResults.Add(new Choice { Label="低胜率推荐", Win=.5, Ai=true });
+        shopEntry.ChoiceResults.Add(new Choice { Label="其他", Win=.4 });
+        shopEntry.Pwin = .85;
+        var folded = ComparisonRows(shopEntry).ToList();
+        ViewTests.Check(!folded.Single(r=>r.Actual).Ai && FoldedAlternatives(folded).Single().Label=="其他" &&
+            folded.Single(r=>r.Ai).Label=="低胜率推荐", "keep a lower-ranked AI pick visible without marking outcomes");
+        rest.ChoiceResults[0].Ai = true;
+        ViewTests.Check(ComparisonRows(rest).First() is { Played:true, Ai:true, Peak:true },
+            "played choice, policy and highest estimate can coincide");
         ViewTests.Check(!ComparisonRows(tie).Any(c => c.Peak) &&
             !ComparisonRows(ChoicePoint("近似",.8,.60611,.60612)).Any(c=>c.Peak),
             "ties and indistinguishable displayed rates get no unique mark");

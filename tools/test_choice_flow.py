@@ -78,6 +78,15 @@ def scan(records, *, inference=True, deferred=False, route_picks=None):
     return rows, scheduled, errors
 
 
+class PolicyTests(unittest.TestCase):
+    def test_only_valid_weighted_decisions_can_receive_the_marker(self):
+        actions = [dict(row=0, prob=1, banned=True), dict(row=3, prob=.8),
+                   dict(row=2, prob=.3), dict(row=1, prob=.7)]
+        self.assertEqual(review.preferred_action(actions, 3), 1)
+        self.assertIsNone(review.preferred_action([dict(row=0), dict(row=1, prob=float('nan'))], 2))
+        self.assertEqual(review.preferred_action([dict(row=1, prob=.5), dict(row=0, prob=.5)], 2), 1)
+
+
 class FirstEventTests(unittest.TestCase):
     def test_reward_before_model_initialization_uses_recording_vocab(self):
         before = record(1, "EVENT", "first", "CHOOSE_OPTION")[3]
@@ -91,6 +100,18 @@ class FirstEventTests(unittest.TestCase):
 
 
 class RouteTests(unittest.TestCase):
+    def test_policy_can_differ_from_selected_route_and_result_frame(self):
+        records = self.branch(chosen=1)
+        def evaluate(backend, frame, *args):
+            return dict(pwin=.5, model="test", actions=[dict(row=0, prob=.9), dict(row=1, prob=.1)]
+                        if frame.kind == s.Kind.MAP else [])
+        with patch.object(Backend, "evaluate", evaluate):
+            rows, _, _ = scan(records, inference=False)
+        points, _ = timeline(rows, [])
+        route = next(p for p in points if p.get("review_kind") == "route")
+        self.assertEqual([(o["played"], o["ai"]) for o in route["choice_results"]],
+                         [(False, True), (True, False)])
+
     def branch(self, chosen=-1, end=2):
         start = record(1, "MAP", "map", "TRAVEL", floor=9)
         finish = record(end, "EVENT", "room", "PROCEED", floor=10)

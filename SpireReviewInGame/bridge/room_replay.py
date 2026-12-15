@@ -621,7 +621,8 @@ class RoomReplay:
                     change = next(iter(continuations[index]))
                     if change:
                         label += " · 模拟" + change
-                choices.append(dict(label=label, action=index, win=fmean(values) if values else None,
+                choices.append(dict(label=label, action=index, ai=index == observed.get("ai_action"),
+                                    win=fmean(values) if values else None,
                                     played=index == picked, replay_samples=len(values),
                                     gold_gain=consistent_gold_gain(gold_deltas[index], len(values)),
                                     **details.get(index, {})))

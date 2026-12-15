@@ -1,6 +1,6 @@
 # 构建 Windows 安装包
 
-准备 Windows x64、《杀戮尖塔 2》v0.115.0、官方 SpireAdvisor 1.9.0、Git、Python 3.11 或更新版本、.NET 9 SDK，以及单独解压的 **Windows x64 .NET 9 Runtime**。v0.11.0 的安装包使用 Runtime 9.0.23。
+准备 Windows x64、《杀戮尖塔 2》v0.115.0、官方 SpireAdvisor 1.9.0、Git、Python 3.11 或更新版本、.NET 9 SDK，以及单独解压的 **Windows x64 .NET 9 Runtime**。v0.13.8 的安装包使用 Runtime 9.0.23。
 
 以下命令在仓库根目录的 PowerShell 中执行。将 `$game` 和 `$runtime` 指向实际位置。
 

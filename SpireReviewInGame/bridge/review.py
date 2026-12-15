@@ -89,6 +89,20 @@ def probability(value):
     return None
 
 
+def preferred_action(actions, count):
+    # Preserve Advisor's order on equal weights. An action belongs to exactly
+    # one decision frame; the next frame's recommendations are unrelated.
+    best, weight = None, 0.0
+    for item in actions:
+        index = item.get("row")
+        if item.get("banned") or type(index) is not int or not 0 <= index < count:
+            continue
+        prob = probability(item.get("prob"))
+        if prob is not None and prob > weight:
+            best, weight = index, prob
+    return best
+
+
 def search_game():
     candidates = []
     configured = os.environ.get("SPIRE_REVIEW_GAME")
@@ -648,7 +662,8 @@ def iter_route_scores(backend, frame, choices, picked, row, context, expected):
             score = probability(result.get("pwin"))
             if score is None or result.get("model") != row["model"]:
                 return []
-            estimates.append(dict(label=choices[index][1], win=score, played=index == picked))
+            estimates.append(dict(label=choices[index][1], win=score, played=index == picked,
+                                  ai=index == row.get("ai_action")))
             yield
     finally:
         backend.engine.games.pop(key, None)
@@ -920,6 +935,7 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     pass
             mark = {}
             if not game[schema.G.IN_COMBAT]:
+                mark["ai_action"] = preferred_action(alternatives, frame.n_actions)
                 # Exclude transport/session headers, retain every observed game
                 # field, table and trailer. Only identical states prove a rollback.
                 mark["state_fingerprint"] = hashlib.sha256(
@@ -977,12 +993,13 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
 
                 row["ancient_options"] = [
                     dict(label=clean_choice(prior_labels.get(index) or branch_label(frame, index, schema, vocab, names)),
-                         played=index == chosen)
+                         played=index == chosen, ai=index == row.get("ai_action"))
                     for index in event_actions(frame, vocab)
                 ]
             if kind in ("CARDREWARD", "BUNDLE") and not automatic and vocab is not None:
                 row["card_options"] = [
-                    dict(label=branch_label(frame, index, schema, vocab, names), played=index == chosen)
+                    dict(label=branch_label(frame, index, schema, vocab, names), played=index == chosen,
+                         ai=index == row.get("ai_action"))
                     for index in card_reward_options(frame, schema)
                 ]
             if kind == "MAP" and not automatic:
@@ -991,7 +1008,7 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     if actual.get("chosen", -1) == -1:
                         row["chosen"] = choices[chosen][1]
                         row["route_confirmed_by_landing"] = True
-                    row["route_options"] = [dict(label=label, played=index == chosen)
+                    row["route_options"] = [dict(label=label, played=index == chosen, ai=index == row.get("ai_action"))
                                             for index, (_, label) in choices.items()]
                     if isinstance(backend, SpireNetBackend) and pwin is not None and result.get("model") == model:
                         context = capture_branch_context(backend, tracker)
@@ -1189,7 +1206,7 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
         if row.get("review_kind") != "choice":
             row.pop("comparison", None)
             row.pop("conservative_loss", None)
-        for internal in ("deck_state", "relic_state", "potion_state", "used_potion", "actual_win", "estimates"):
+        for internal in ("deck_state", "relic_state", "potion_state", "used_potion", "actual_win", "estimates", "ai_action"):
             row.pop(internal, None)
     if restarted:
         floors = "、".join(map(str, dict.fromkeys(restarted)))
