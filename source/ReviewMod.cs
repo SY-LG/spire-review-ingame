@@ -61,7 +61,16 @@ public static class Entry
             {
                 GD.PushWarning("[SpireReview] 奖励动作录制启动失败：" + error.Message);
             }
-            var view = new ReviewView(tree, new ReviewWorker(folder), checkpoints);
+            CombatActionRecorder? combatActions = null;
+            try
+            {
+                combatActions = new CombatActionRecorder(dataDirectory);
+            }
+            catch (Exception error)
+            {
+                GD.PushWarning("[SpireReview] 战斗动作录制启动失败：" + error.Message);
+            }
+            var view = new ReviewView(tree, new ReviewWorker(folder), checkpoints, combatActions);
             tree.ProcessFrame += view.Tick;
             tree.Root.TreeExiting += () =>
             {
@@ -69,6 +78,7 @@ public static class Entry
                 view.Dispose();
                 checkpoints?.Dispose();
                 rewards?.Dispose();
+                combatActions?.Dispose();
             };
             GD.Print("[SpireReview] Game review overlay ready (F4).");
         }
@@ -92,6 +102,8 @@ internal sealed class ReviewWorker : IDisposable
     public volatile string Progress = "";
     public bool ParallelFloors { get; set; } = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_WORKERS") == "2";
     public bool ChoicesFirst { get; set; } = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_PRIORITY") == "choices";
+    public string BridgePath => _bridge;
+    public string PythonPath => _python;
 
     public ReviewWorker(string folder)
     {
@@ -122,7 +134,8 @@ internal sealed class ReviewWorker : IDisposable
     {
         try
         {
-            await using var input = File.OpenRead(run);
+            await using var input = new FileStream(run, FileMode.Open, System.IO.FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, bufferSize: 16384, useAsync: true);
             var hash = Convert.ToHexString(await SHA256.HashDataAsync(input).ConfigureAwait(false)).ToLowerInvariant();
             var path = Path.Combine(System.Environment.GetFolderPath(
                 System.Environment.SpecialFolder.LocalApplicationData), "SpireReview", "reports", hash + ".json");
@@ -268,7 +281,8 @@ internal sealed class ReviewWorker : IDisposable
                 throw new InvalidOperationException(last ?? "本地分析没有返回结果。");
             }
             cancellation.ThrowIfCancellationRequested();
-            await using var stream = File.OpenRead(output);
+            await using var stream = new FileStream(output, FileMode.Open, System.IO.FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, bufferSize: 16384, useAsync: true);
             return await JsonSerializer.DeserializeAsync<T>(stream, Options).ConfigureAwait(false)
                 ?? throw new InvalidOperationException("复盘数据为空。");
         }
@@ -316,6 +330,7 @@ internal sealed class ReviewView : IDisposable
     private readonly SceneTree _tree;
     private readonly ReviewWorker _worker;
     private readonly ReplayCheckpointRecorder? _checkpoints;
+    private readonly CombatActionRecorder? _combatActions;
     private readonly CanvasLayer _layer;
     private readonly Button _open;
     private readonly Control _overlay;
@@ -334,6 +349,7 @@ internal sealed class ReviewView : IDisposable
     private readonly Button _nextPoint;
     private readonly Label _details;
     private readonly VBoxContainer _comparison;
+    private readonly CombatReviewPanel _combatPanel;
     private readonly ScrollContainer _detailScroll;
     private readonly Label _notes;
     private readonly Control _chart;
@@ -377,11 +393,12 @@ internal sealed class ReviewView : IDisposable
     private enum Tab { Curve, Combat }
     private readonly record struct ListScroll(string? Anchor, double Offset, double Value);
 
-    public ReviewView(SceneTree tree, ReviewWorker worker, ReplayCheckpointRecorder? checkpoints)
+    public ReviewView(SceneTree tree, ReviewWorker worker, ReplayCheckpointRecorder? checkpoints, CombatActionRecorder? combatActions = null)
     {
         _tree = tree;
         _worker = worker;
         _checkpoints = checkpoints;
+        _combatActions = combatActions;
         _font = CreateFont();
         _layer = new CanvasLayer { Layer = 115, Name = "SpireReviewInGame" };
         _tree.Root.AddChild(_layer);
@@ -595,6 +612,9 @@ internal sealed class ReviewView : IDisposable
         _details = Label("点曲线或左侧一条记录查看。", 17, Ink, wrap: true);
         content.AddChild(_details);
         _comparison = Vertical(content, 6);
+        _combatPanel = new CombatReviewPanel(
+            content, _worker.BridgePath, _worker.PythonPath,
+            Button, Label, Gold, Ink, Muted, Line);
 
         BuildSettings(settings);
         BuildHelp(help);
@@ -691,7 +711,7 @@ internal sealed class ReviewView : IDisposable
 
     private void BuildSettings(Button opener)
     {
-        var (body, _, close) = BuildDialog(opener, "复算设置", new Vector2(580, 350),
+        var (body, _, close) = BuildDialog(opener, "复算设置", new Vector2(580, 440),
             "设置从下次整局分析起生效，退出游戏后恢复默认。\n要复算已保存的报告，请点击「重新分析」。");
         Button SwitchOption(string name, string description, bool enabled, Action<bool> write)
         {
@@ -723,7 +743,9 @@ internal sealed class ReviewView : IDisposable
             _worker.ParallelFloors, value => _worker.ParallelFloors = value);
         var choices = SwitchOption("局外优先", "先计算有局外选择的短楼层。你点击的节点仍会优先计算。",
             _worker.ChoicesFirst, value => _worker.ChoicesFirst = value);
-        TrapFocus(close, parallel, choices);
+        var recordCombat = SwitchOption("录制战斗动作", "记录每场战斗内真实执行的出牌、药水与选牌动作，用于模型重打与逐回合分歧分析。",
+            _combatActions?.Enabled ?? false, value => { if (_combatActions is not null) _combatActions.Enabled = value; });
+        TrapFocus(close, parallel, choices, recordCombat);
     }
 
     private void BuildHelp(Button opener)
@@ -884,6 +906,7 @@ internal sealed class ReviewView : IDisposable
         _previousF4 = f4;
         _previousEscape = escape;
         CompletePending();
+        _combatPanel.Tick();
         if (_listTask is not null)
             _mainStatus.Text = _worker.Progress;
         if (_analysisRun is { } active)
@@ -933,6 +956,12 @@ internal sealed class ReviewView : IDisposable
         _notes.Text = "";
         _notes.Visible = false;
         Switch(Tab.Curve);
+        if (!string.IsNullOrEmpty(run.UnsupportedReason))
+        {
+            _mainStatus.Text = run.UnsupportedReason;
+            UpdateActions();
+            return;
+        }
         if (_analysisRun?.Path == run.Path && _analysisPreview is { } preview)
             Display(preview);
         else if (_saved.TryGetValue(run.Path, out var saved))
@@ -950,6 +979,12 @@ internal sealed class ReviewView : IDisposable
     {
         if (SelectedRun is not { } run || _listTask is not null || _pendingAnalysis is not null)
             return;
+        if (!string.IsNullOrEmpty(run.UnsupportedReason))
+        {
+            _mainStatus.Text = run.UnsupportedReason;
+            UpdateActions();
+            return;
+        }
         if (!refresh && _report is not null && _reviewedRun == run.Path)
         {
             Browse();
@@ -1355,16 +1390,25 @@ internal sealed class ReviewView : IDisposable
                 ShowComparison(pos);
             else
                 _details.Text = string.Join("\n", ReviewDetails(pos));
+            if (pos.ReviewKind == "fight" && pos.Floor > 0 && !string.IsNullOrEmpty(_reviewedRun))
+                _combatPanel.ShowForCombat(_reviewedRun, pos.Floor, 1);
+            else
+                _combatPanel.Hide();
             _chart.QueueRedraw();
             return;
         }
         _details.Text = string.Join("\n", CombatDetails(pos));
+        if (pos.Floor > 0 && !string.IsNullOrEmpty(_reviewedRun))
+            _combatPanel.ShowForCombat(_reviewedRun, pos.Floor, Math.Max(1, pos.Round));
+        else
+            _combatPanel.Hide();
         _chart.QueueRedraw();
     }
 
     private void ClearComparison()
     {
         _comparison.Visible = false;
+        _combatPanel.Hide();
         _details.TooltipText = "";
         _details.MouseFilter = Control.MouseFilterEnum.Ignore;
         foreach (var child in _comparison.GetChildren())
@@ -1985,7 +2029,11 @@ internal sealed class ReviewView : IDisposable
         return column;
     }
 
-    public void Dispose() => _worker.Dispose();
+    public void Dispose()
+    {
+        _combatPanel.Dispose();
+        _worker.Dispose();
+    }
 }
 
 internal sealed class RunIndex
@@ -2004,6 +2052,7 @@ internal sealed class RunChoice
     public string Date { get; set; } = "";
     public string Result { get; set; } = "";
     public bool Captured { get; set; }
+    [JsonPropertyName("unsupported_reason")] public string UnsupportedReason { get; set; } = "";
 }
 
 internal sealed class Report
