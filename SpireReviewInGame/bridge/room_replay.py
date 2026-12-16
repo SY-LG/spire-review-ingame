@@ -19,7 +19,7 @@ from threading import Thread
 import review
 import single_target
 
-REVISION = 24
+REVISION = 25
 SAMPLE_BATCHES = (4, 8, 16, 32)
 ENGINE = review.HERE.parent / "replay-engine"
 
