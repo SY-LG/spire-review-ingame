@@ -14,6 +14,8 @@
     <Compile Include="source/ReviewHelp.cs" />
     <Compile Include="source/ReplayCheckpointRecorder.cs" />
     <Compile Include="source/RewardActionRecorder.cs" />
+    <Compile Include="source/CombatActionRecorder.cs" />
+    <Compile Include="source/CombatReviewPanel.cs" />
     <Compile Include="source/RelicEvidence.cs" />
     <Reference Include="SpireAdvisor" HintPath="$(GameDir)/mods/SpireAdvisor/SpireAdvisor.dll" Private="false" />
     <Reference Include="sts2" HintPath="$(GameData)/sts2.dll" Private="false" />
