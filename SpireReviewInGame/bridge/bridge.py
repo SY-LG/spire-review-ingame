@@ -123,6 +123,32 @@ def analyze_run(args, progress):
     return data
 
 
+def _resolve_vocab_dir(mod_dir: Path, engine_dir: Path, *, prefer_advisor: bool = False) -> Path:
+    """Locate the SpireNet vocab directory across standard install.py and dev layouts.
+
+    SpireHost defaults to replay-engine/host/vocab (copied & verified from SpireAdvisor at install time),
+    while AdvisorEngine follows review.py and prefers mods/SpireAdvisor/vocab directly.
+    """
+    host_vocab = engine_dir / "host" / "vocab"
+    advisor_mod = review.search_game()
+    advisor_vocab = (advisor_mod / "vocab") if advisor_mod is not None else None
+    candidates: list[Path] = []
+    if prefer_advisor:
+        if advisor_vocab is not None:
+            candidates.append(advisor_vocab)
+        candidates.append(host_vocab)
+    else:
+        candidates.append(host_vocab)
+        if advisor_vocab is not None:
+            candidates.append(advisor_vocab)
+    candidates.append(mod_dir / "vocab")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    tried = "、".join(str(p) for p in candidates)
+    raise RuntimeError(f"找不到 SpireNet 词表目录（已检查：{tried}）")
+
+
 def _resolve_combat_engine(mod_dir: Path):
     """Locate dotnet, SpireHost.dll, game dir, and vocab dir from deployed mod or env."""
     engine_dir = room_replay.ENGINE
@@ -142,11 +168,9 @@ def _resolve_combat_engine(mod_dir: Path):
             dotnet = Path(found) if found else Path("dotnet")
     host_dll = engine_dir / "host" / "SpireHost.dll"
     game_dir = engine_dir / "game"
-    vocab_dir = mod_dir / "vocab"
-    if not vocab_dir.is_dir():
-        vocab_dir = review.ADVISOR / "vocab"
     if not host_dll.is_file():
         raise RuntimeError(f"找不到战斗重放引擎：{host_dll}")
+    vocab_dir = _resolve_vocab_dir(mod_dir, engine_dir)
     return dotnet, host_dll, game_dir, vocab_dir
 
 
@@ -262,16 +286,14 @@ def _extract_disabled_melted(save_path: Path, attempt: dict) -> list[dict]:
 
 def _load_advisor_engine(mod_dir: Path, ckpt: Path):
     import sys
-    server_dir = review.search_game()
-    if server_dir is not None:
-        advisor_server = server_dir.parent / "SpireAdvisor" / "server"
+    advisor_mod = review.search_game()
+    if advisor_mod is not None:
+        advisor_server = advisor_mod / "server"
         if advisor_server.is_dir() and str(advisor_server) not in sys.path:
             sys.path.insert(0, str(advisor_server))
     from infer import AdvisorEngine
     models_dir = review.ADVISOR / "models"
-    vocab_dir = mod_dir / "vocab"
-    if not vocab_dir.is_dir():
-        vocab_dir = review.ADVISOR / "vocab"
+    vocab_dir = _resolve_vocab_dir(mod_dir, room_replay.ENGINE, prefer_advisor=True)
     return AdvisorEngine(
         ckpt=ckpt,
         vocab_dir=vocab_dir,
