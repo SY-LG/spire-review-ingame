@@ -184,6 +184,11 @@ internal sealed class CombatActionRecorder : IDisposable
                 attempt = _attemptId;
                 index = _combatIndex;
             }
+            var preCombatSession = _session;
+            var preCombatSerial = _serial;
+            // Clear stale previous-room serial so fast T1 inputs before Advisor's first combat frame
+            // do not inherit a non-combat / prior-room serial.
+            _serial = 0;
             RelicEvidence? evidence = null;
             try { evidence = RelicEvidence.Capture(player); } catch { }
             WriteRecord(new
@@ -200,8 +205,8 @@ internal sealed class CombatActionRecorder : IDisposable
                 hp = player.Creature.CurrentHp,
                 maxHp = player.Creature.MaxHp,
                 gold = player.Gold,
-                session = _session,
-                serial = _serial,
+                session = preCombatSession,
+                serial = preCombatSerial,
                 time = DateTime.UtcNow.Ticks,
                 relicEvidence = evidence,
             });

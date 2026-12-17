@@ -118,16 +118,18 @@ def verify_frame_digests(
     step_frames: list[dict] | None = None,
     *,
     end_relic_verified: bool = False,
+    stale_begin_key: tuple[str, int] | None = None,
 ) -> dict:
     """L3 verification: compare SpireHost frame body SHA-256 against recorded Advisor .bin frames.
 
     Only checks actions whose (session, serial) is unique within this combat, avoiding false
-    positives when fast consecutive inputs share one Advisor polling serial.
+    positives when fast consecutive inputs share one Advisor polling serial or when a fast T1
+    action inherited the stale pre-combat serial recorded at combat_begin.
     Tolerates single-frame live-game relic visual reset lag (COUNTER > 0 -> 0 with identical STATUS
     and every other byte identical) ONLY when a subsequent frame converges back to bit-for-bit match.
     """
     if frames_root is None or not frames_root.is_dir():
-        return {"checked": 0, "matched": 0, "missing": len(frame_digests), "skipped_shared": 0, "transient_relic": 0, "mismatched": []}
+        return {"checked": 0, "matched": 0, "missing": len(frame_digests), "skipped_shared": 0, "skipped_stale": 0, "transient_relic": 0, "mismatched": []}
 
     serial_counts = Counter(
         (str(item.get("session") or ""), int(item.get("serial") or 0))
@@ -152,6 +154,7 @@ def verify_frame_digests(
     transient_candidates: list[tuple[int, dict]] = []
     missing = 0
     skipped_shared = 0
+    skipped_stale = 0
     results_seq: list[bool] = []  # True for exact match at each checked index
 
     for item in frame_digests:
@@ -159,6 +162,9 @@ def verify_frame_digests(
         serial = int(item.get("serial") or 0)
         host_sha = str(item.get("bodySha") or "")
         if not session or serial <= 0 or not host_sha:
+            continue
+        if stale_begin_key is not None and (session, serial) == stale_begin_key:
+            skipped_stale += 1
             continue
         if serial_counts[(session, serial)] > 1:
             skipped_shared += 1
@@ -212,6 +218,7 @@ def verify_frame_digests(
         "matched": matched,
         "missing": missing,
         "skipped_shared": skipped_shared,
+        "skipped_stale": skipped_stale,
         "transient_relic": transient_relic,
         "mismatched": mismatched,
     }
@@ -265,11 +272,20 @@ def verify_baseline(
         if rec_relic_digest and host_relic_digest and rec_relic_digest == host_relic_digest:
             end_relic_verified = True
 
+    stale_begin_key = None
+    if attempt is not None:
+        begin_rec = attempt.get("begin") or {}
+        b_sess = str(begin_rec.get("session") or "")
+        b_ser = int(begin_rec.get("serial") or 0)
+        if b_sess and b_ser > 0:
+            stale_begin_key = (b_sess, b_ser)
+
     l3 = verify_frame_digests(
         baseline.get("frameDigests") or [],
         frames_root,
         baseline.get("stepFrames"),
         end_relic_verified=end_relic_verified,
+        stale_begin_key=stale_begin_key,
     )
     if require_l3_match and l3["checked"] > 0 and l3["mismatched"]:
         first = l3["mismatched"][0]

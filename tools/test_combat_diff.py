@@ -301,6 +301,30 @@ class CombatDiffTests(unittest.TestCase):
             finally:
                 review.search_game = orig
 
+    def test_verify_frame_digests_skips_stale_pre_combat_begin_serial(self):
+        import hashlib
+        import combat_replay
+        with tempfile.TemporaryDirectory() as tmp:
+            sess_dir = Path(tmp) / "sess-1"
+            sess_dir.mkdir(parents=True)
+            stale_bin = b"\x00" * 64 + b"map-frame-from-previous-floor"
+            good_bin = b"\x00" * 64 + b"combat-turn1-frame"
+            (sess_dir / "00894-Map.bin").write_bytes(stale_bin)
+            (sess_dir / "00895-Combat.bin").write_bytes(good_bin)
+            good_sha = hashlib.sha256(good_bin[64:]).hexdigest()
+            l3 = combat_replay.verify_frame_digests(
+                [
+                    {"seq": 1, "session": "sess-1", "serial": 894, "bodySha": "0" * 64},
+                    {"seq": 2, "session": "sess-1", "serial": 895, "bodySha": good_sha},
+                ],
+                Path(tmp),
+                stale_begin_key=("sess-1", 894),
+            )
+            self.assertEqual(l3["skipped_stale"], 1)
+            self.assertEqual(l3["checked"], 1)
+            self.assertEqual(l3["matched"], 1)
+            self.assertEqual(l3["mismatched"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
