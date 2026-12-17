@@ -1,11 +1,13 @@
 --- a/host/SpireHost/Commands.cs
 +++ b/host/SpireHost/Commands.cs
-@@ -175,6 +175,8 @@
+@@ -175,6 +175,10 @@
                  return SpireHost.Search.ShadowServe.Run(session, a);
              case "shadow-selftest":
                  return SpireHost.Search.ShadowServe.SelfTest(session, a);
 +            case "room-replay-serve":
 +                return SpireHost.Search.RoomCheckpointReplay.Serve(session);
++            case "combat-replay-serve":
++                return SpireHost.Search.CombatCheckpointReplay.Serve(session);
              case "search-fork-test":
                  return SpireHost.Search.Tests.ForkTests.Run(session, a);
              case "draw-knowledge-test":

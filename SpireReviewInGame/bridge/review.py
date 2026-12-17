@@ -900,16 +900,29 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                             for item in actual.get("top3", []) if "row" in item}
             alternatives = [] if automatic else result.get("actions") or actual.get("top3", [])
             top = []
-            for option in alternatives:
-                index = option.get("row")
-                if not isinstance(index, int) or index < 0 or option.get("banned"):
-                    continue
-                top.append(dict(
-                    label=translate_label(game_dir, option.get("label")) or prior_labels.get(index) or action_label(frame, index, schema, vocab, names),
-                    prob=probability(option.get("prob")), win=probability(option.get("win")), played=index == chosen,
-                ))
-                if len(top) == 3:
-                    break
+            identical_card = False
+            if game[schema.G.IN_COMBAT] and alternatives:
+                import combat_diff as _cd
+                top, identical_card = _cd.merge_identical_combat_top(
+                    frame,
+                    schema,
+                    alternatives,
+                    chosen,
+                    lambda idx, opt: translate_label(game_dir, opt.get("label")) or prior_labels.get(idx) or action_label(frame, idx, schema, vocab, names),
+                    probability,
+                    limit=3,
+                )
+            else:
+                for option in alternatives:
+                    index = option.get("row")
+                    if not isinstance(index, int) or index < 0 or option.get("banned"):
+                        continue
+                    top.append(dict(
+                        label=translate_label(game_dir, option.get("label")) or prior_labels.get(index) or action_label(frame, index, schema, vocab, names),
+                        prob=probability(option.get("prob")), win=probability(option.get("win")), played=index == chosen,
+                    ))
+                    if len(top) == 3:
+                        break
             context = {}
             if seat is not None:
                 hand = frame.table(schema.Table.CARDS)
@@ -942,6 +955,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     str(frame.vocab_hash).encode("ascii") + b":" + payload[schema.GLOBAL_OFFSET:]
                 ).hexdigest()
             if game[schema.G.IN_COMBAT]:
+                if identical_card:
+                    mark["identical_card"] = True
                 context.update(combat_context(frame, schema, vocab, names, seat))
                 mark["encounter"] = "、".join(dict.fromkeys(
                     vocab_label(vocab, "monster", creature[schema.CreatureCol.MODEL_ID], names)
@@ -1202,6 +1217,51 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
         if row["combat"] and len(names) == 1:
             row["encounter"] = names[0]
     points, battles = review_timeline(rows, history)
+    if not points:
+        import combat_actions as _ca
+        by_floor = _ca.load(OUTPUT / "combat-actions.jsonl", run)
+        if by_floor:
+            for fl in sorted(by_floor):
+                att = _ca.final_attempt(by_floor[fl])
+                if att is None:
+                    continue
+                begin = att.get("begin") or {}
+                end = att.get("end") or {}
+                enc_list = encounters.get(fl, [])
+                enc_name = enc_list[0] if enc_list else f"第 {fl} 层战斗"
+                hp_start = begin.get("hp")
+                hp_end = end.get("hp")
+                rounds = max((int(a.get("round") or 0) for a in att.get("actions") or ()), default=1)
+                points.append({
+                    "id": f"combat-ledger-{fl}",
+                    "floor": fl,
+                    "stage": enc_name,
+                    "review_label": f"战斗 · {enc_name}",
+                    "encounter": enc_name,
+                    "review_kind": "fight",
+                    "review_category": "fight",
+                    "review_source": f"combat-ledger-{fl}",
+                    "combat": True,
+                    "round": rounds,
+                    "won": 1 if att.get("won") else 0,
+                    "continuity": "",
+                    "model": "",
+                    "pwin": None,
+                    "reloaded": len(by_floor[fl]) > 1,
+                    "battle": {
+                        "id": f"combat-ledger-{fl}",
+                        "floor": fl,
+                        "start_hp": hp_start,
+                        "actual": hp_end,
+                        "potions_used": [],
+                    },
+                    "choice_results": [],
+                    "effects": [],
+                    "shop_purchases": [],
+                })
+            if "这局没有匹配的决策录制。" in warnings:
+                warnings.remove("这局没有匹配的决策录制。")
+            warnings.insert(0, f"未开启 Advisor 静默录制，已从战斗录制载入 {len(points)} 场战斗（可直接运行模型重打与逐回合分歧分析）。")
     for row in (*points, *rows):
         if row.get("review_kind") != "choice":
             row.pop("comparison", None)

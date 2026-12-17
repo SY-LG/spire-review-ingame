@@ -21,6 +21,7 @@ git -C $upstream apply (Join-Path $PWD 'third_party/spirenet-room-replay.patch')
 git -C $upstream apply (Join-Path $PWD 'third_party/advisor-1.9.0-game-0.115.patch')
 Copy-Item .\source\RelicEvidence.cs (Join-Path $upstream 'host/SpireHost.Search/')
 Copy-Item .\source\RoomCheckpointReplay.cs (Join-Path $upstream 'host/SpireHost.Search/')
+Copy-Item .\source\CombatCheckpointReplay.cs (Join-Path $upstream 'host/SpireHost.Search/')
 python (Join-Path $upstream 'host/tools/prepare_game_dir.py') $game
 & (Join-Path $upstream 'host/make-publicized.ps1')
 dotnet build (Join-Path $upstream 'host/SpireHost/SpireHost.csproj') -c Release -p:DebugType=None -m:1 -nodeReuse:false -p:UseSharedCompilation=false
