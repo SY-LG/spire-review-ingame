@@ -282,6 +282,25 @@ class CombatDiffTests(unittest.TestCase):
         self.assertEqual(res["turns"][0]["error"], "missing_snapshot")
         self.assertFalse(res["turns"][0]["isDiff"])
 
+    def test_resolve_vocab_dir_prefers_standard_replay_engine_host_vocab(self):
+        import bridge
+        import review
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "SpireReviewInGame"
+            engine_dir = mod_dir / "replay-engine"
+            host_vocab = engine_dir / "host" / "vocab"
+            advisor_mod = Path(tmp) / "SpireAdvisor"
+            advisor_vocab = advisor_mod / "vocab"
+            host_vocab.mkdir(parents=True)
+            advisor_vocab.mkdir(parents=True)
+            orig = review.search_game
+            review.search_game = lambda: advisor_mod
+            try:
+                self.assertEqual(bridge._resolve_vocab_dir(mod_dir, engine_dir), host_vocab)
+                self.assertEqual(bridge._resolve_vocab_dir(mod_dir, engine_dir, prefer_advisor=True), advisor_vocab)
+            finally:
+                review.search_game = orig
+
 
 if __name__ == "__main__":
     unittest.main()
