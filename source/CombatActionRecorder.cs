@@ -156,7 +156,7 @@ internal sealed class CombatActionRecorder : IDisposable
     private static void FramePrefix(Request __0)
     {
         var recorder = Volatile.Read(ref _active);
-        if (recorder is null || __0.Frame.Length < 144 || (string?)__0.Header["op"] != "infer")
+        if (recorder is null || PracticeSandbox.IsIsolated || __0.Frame.Length < 144 || (string?)__0.Header["op"] != "infer")
             return;
         recorder._session = (string?)__0.Header["game"] ?? "";
         recorder._serial = __0.Serial;
@@ -166,7 +166,7 @@ internal sealed class CombatActionRecorder : IDisposable
     {
         Safe(() =>
         {
-            if (!_enabled)
+            if (!_enabled || PracticeSandbox.IsIsolated)
                 return;
             var manager = RunManager.Instance;
             var run = manager?.DebugOnlyGetState();
@@ -445,7 +445,7 @@ internal sealed class CombatActionRecorder : IDisposable
 
     private void WriteAction(string verb, RunState run, CombatState combat, Player player, object? payload, int preEnergy = -1, int preBlock = -1)
     {
-        if (!_enabled)
+        if (!_enabled || PracticeSandbox.IsIsolated)
             return;
         string attempt;
         int index;
