@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -44,6 +47,7 @@ internal sealed class PracticeAuditCounters
     public int BlockedSteamStats;
     public int BlockedMetrics;
     public int BlockedAdvisorPost;
+    public int BlockedFrameDump;
     public int RedirectedRunSaves;
     public int RedirectedRunLoads;
     public int RedirectedRunDeletes;
@@ -57,6 +61,7 @@ internal sealed class PracticeAuditCounters
         Interlocked.Exchange(ref BlockedSteamStats, 0);
         Interlocked.Exchange(ref BlockedMetrics, 0);
         Interlocked.Exchange(ref BlockedAdvisorPost, 0);
+        Interlocked.Exchange(ref BlockedFrameDump, 0);
         Interlocked.Exchange(ref RedirectedRunSaves, 0);
         Interlocked.Exchange(ref RedirectedRunLoads, 0);
         Interlocked.Exchange(ref RedirectedRunDeletes, 0);
@@ -66,8 +71,9 @@ internal sealed class PracticeAuditCounters
         $"cloudBatch={Volatile.Read(ref BlockedCloudBatch)}, progress={Volatile.Read(ref BlockedProgressSave)}, " +
         $"history={Volatile.Read(ref BlockedRunHistory)}, ach={Volatile.Read(ref BlockedAchievement)}, " +
         $"stats={Volatile.Read(ref BlockedSteamStats)}, metrics={Volatile.Read(ref BlockedMetrics)}, " +
-        $"advisor={Volatile.Read(ref BlockedAdvisorPost)}, runSave={Volatile.Read(ref RedirectedRunSaves)}, " +
-        $"runLoad={Volatile.Read(ref RedirectedRunLoads)}, runDel={Volatile.Read(ref RedirectedRunDeletes)}";
+        $"advisor={Volatile.Read(ref BlockedAdvisorPost)}, frameDump={Volatile.Read(ref BlockedFrameDump)}, " +
+        $"runSave={Volatile.Read(ref RedirectedRunSaves)}, runLoad={Volatile.Read(ref RedirectedRunLoads)}, " +
+        $"runDel={Volatile.Read(ref RedirectedRunDeletes)}";
 }
 
 /// <summary>
@@ -99,10 +105,25 @@ internal static class PracticeSandbox
     private static ProgressState? _savedOriginalProgress;
     private static RunState? _ownedRunState;
 
+    // Advisor live-inference isolation & handoff hooks (Fail-Closed).
+    private static volatile bool _frameDumpTranspilerVerified;
+    private static volatile string _frameDumpTranspilerError = "帧写入 Transpiler 尚未验证。";
+    private static volatile bool _allowLiveAdvisor;
+    private static object? _advisorLoopInstance;
+    private static FieldInfo? _settingsModelBtnsField;
+    private static FieldInfo? _loopSettingsField;
+
     public static PracticeAuditCounters Audit { get; } = new();
     public static bool IsAvailable => _isAvailable;
     public static string UnavailableReason => _unavailableReason;
     public static bool IsIsolated => _isIsolated;
+    public static bool AdvisorLiveInferenceSupported => _frameDumpTranspilerVerified;
+    public static string AdvisorLiveUnsupportedReason => _frameDumpTranspilerError;
+    public static bool IsLiveAdvisorEnabled => _isIsolated && _allowLiveAdvisor && _frameDumpTranspilerVerified;
+    public static object? AdvisorLoopInstance => Volatile.Read(ref _advisorLoopInstance);
+
+    public static Func<Request, bool>? AdvisorPostInterceptor { get; set; }
+    public static Action<object>? AdvisorPollReplyObserver { get; set; }
 
     public static PracticeState State
     {
@@ -115,6 +136,23 @@ internal static class PracticeSandbox
     }
 
     public static event Action<string>? Exited;
+    public static event Action<RunState>? PracticeRunLaunched;
+
+    public static bool SetLiveAdvisorEnabled(bool enabled)
+    {
+        if (!enabled)
+        {
+            _allowLiveAdvisor = false;
+            return true;
+        }
+        if (!_isIsolated || !_frameDumpTranspilerVerified || AdvisorPostInterceptor is null)
+        {
+            _allowLiveAdvisor = false;
+            return false;
+        }
+        _allowLiveAdvisor = true;
+        return true;
+    }
 
     /// <summary>
     /// Installs all required isolation Harmony patches (Fail-Closed) and cleans up orphaned
@@ -194,40 +232,76 @@ internal static class PracticeSandbox
                     AccessTools.Method(typeof(RunManager), nameof(RunManager.Launch), Type.EmptyTypes),
                     postfix: nameof(DisableCombatReplayWriterPostfix));
 
-                // 8. SpireAdvisor complete practice freeze (Section 5 safe delivery path):
+                // 8. SpireAdvisor isolation:
                 // Never patch Config DumpFrames/LogDecisions getters (Config.Save would persist false!).
-                // Instead freeze AdvisorLoop.Step / DecisionLog / AssistTop / RefreshMarks / PollReply,
-                // AutoPlay.Tick, and non-control AdvisorClient.Post at the runtime boundary.
+                // Always block DecisionLog, Keys, and AutoPlay.Tick during isolation.
+                // Gate Step / AssistTop / RefreshMarks / PollReply / Post by IsLiveAdvisorEnabled,
+                // and install an IL-verified Transpiler on AdvisorLoop.Step to suppress frame dumps
+                // without touching Config. Fail-closed: if Transpiler verification fails, live practice
+                // inference stays disabled while practice mode itself remains fully usable.
                 var advisorAsm = typeof(AdvisorClient).Assembly;
                 var advisorLoopType = advisorAsm.GetType("SpireAdvisor.Advisor.AdvisorLoop")
                     ?? throw new MissingMemberException("找不到 SpireAdvisor.Advisor.AdvisorLoop。");
                 var autoPlayType = advisorAsm.GetType("SpireAdvisor.Game.AutoPlay")
                     ?? throw new MissingMemberException("找不到 SpireAdvisor.Game.AutoPlay。");
 
-                PatchRequired(harmony,
-                    AccessTools.Method(advisorLoopType, "Step", new[] { typeof(double) }),
-                    prefix: nameof(BlockAdvisorLoopPrefix));
+                var stepMethod = AccessTools.Method(advisorLoopType, "Step", new[] { typeof(double) })
+                    ?? throw new MissingMemberException("找不到 AdvisorLoop.Step(double)。");
+                PatchRequired(harmony, stepMethod, prefix: nameof(GateAdvisorLoopStepPrefix));
                 PatchRequired(harmony,
                     AccessTools.Method(advisorLoopType, "DecisionLog", new[] { typeof(int) }),
-                    prefix: nameof(BlockAdvisorLoopPrefix));
+                    prefix: nameof(BlockAlwaysInPracticePrefix));
                 PatchRequired(harmony,
                     AccessTools.Method(advisorLoopType, "AssistTop", Type.EmptyTypes),
-                    prefix: nameof(BlockAdvisorAssistPrefix));
+                    prefix: nameof(GateAdvisorAssistPrefix));
                 PatchRequired(harmony,
                     AccessTools.Method(advisorLoopType, "RefreshMarks", new[] { typeof(double) }),
-                    prefix: nameof(BlockAdvisorLoopPrefix));
+                    prefix: nameof(GateAdvisorWhenFrozenPrefix));
                 PatchRequired(harmony,
                     AccessTools.Method(advisorLoopType, "PollReply", Type.EmptyTypes),
-                    prefix: nameof(BlockAdvisorLoopPrefix));
+                    prefix: nameof(GateAdvisorWhenFrozenPrefix),
+                    postfix: nameof(AfterAdvisorPollReplyPostfix));
                 PatchRequired(harmony,
                     AccessTools.Method(advisorLoopType, "Keys", Type.EmptyTypes),
-                    prefix: nameof(BlockAdvisorLoopPrefix));
+                    prefix: nameof(GateAdvisorPlayingPrefix));
                 PatchRequired(harmony,
                     AccessTools.Method(autoPlayType, "Tick", new[] { advisorLoopType, typeof(double), typeof(bool) }),
-                    prefix: nameof(BlockAdvisorLoopPrefix));
+                    prefix: nameof(GateAutoPlayTickPrefix));
+                PatchRequired(harmony,
+                    AccessTools.Method(autoPlayType, "HandleGameOverAndRestartAsync", Type.EmptyTypes),
+                    prefix: nameof(BlockAutoPlayTaskPrefix));
+                PatchRequired(harmony,
+                    AccessTools.Method(autoPlayType, "StartFromMainMenuAsync", Type.EmptyTypes),
+                    prefix: nameof(BlockAutoPlayTaskPrefix));
+                PatchRequired(harmony,
+                    AccessTools.Method(autoPlayType, "LaunchSoloRunOnMenuAsync", Type.EmptyTypes),
+                    prefix: nameof(BlockAutoPlayBoolTaskPrefix));
                 PatchRequired(harmony,
                     AccessTools.Method(typeof(AdvisorClient), nameof(AdvisorClient.Post), new[] { typeof(Request) }),
-                    prefix: nameof(BlockAdvisorPostPrefix));
+                    prefix: nameof(GateAdvisorPostPrefix));
+                PatchRequired(harmony,
+                    AccessTools.Method(typeof(AdvisorClient), nameof(AdvisorClient.PostControl), new[] { typeof(Request) }),
+                    prefix: nameof(GateAdvisorControlPostPrefix));
+
+                // P1-2: Prevent SettingsPanel model buttons & ResetDefaults from mutating cfg.SelectedModel,
+                // persisting Config.Save, or setting _modelSwitching=true during practice isolation.
+                var settingsPanelType = advisorAsm.GetType("SpireAdvisor.Ui.SettingsPanel");
+                if (settingsPanelType is not null)
+                {
+                    _settingsModelBtnsField = AccessTools.Field(settingsPanelType, "_modelBtns");
+                    _loopSettingsField = AccessTools.Field(advisorLoopType, "_settings");
+                    PatchOptional(harmony,
+                        AccessTools.Method(settingsPanelType, "SetModelState"),
+                        postfix: nameof(AfterSettingsSetModelStatePostfix));
+                    PatchOptional(harmony,
+                        AccessTools.Method(settingsPanelType, "ResetDefaults", Type.EmptyTypes),
+                        prefix: nameof(BlockAlwaysInPracticePrefix));
+                }
+                PatchOptional(harmony,
+                    AccessTools.Method(advisorLoopType, "RequestSelectModel", new[] { typeof(string) }),
+                    prefix: nameof(BlockAlwaysInPracticePrefix));
+
+                TryInstallFrameDumpTranspiler(harmony, stepMethod);
 
                 // 9. Lifecycle exit hooks (ReturnToMainMenu, GoToTimeline, RunManager.CleanUp)
                 PatchRequired(harmony,
@@ -408,8 +482,10 @@ internal static class PracticeSandbox
                 _practiceMigration = migration;
                 _practiceRunSaveManager = runSaveManager;
                 _exitingToMenuOrTimeline = false;
+                _allowLiveAdvisor = false;
                 _isIsolated = true;
                 _state = PracticeState.Loading;
+                SetAdvisorSettingsModelButtonsLocked(true);
             }
             catch
             {
@@ -505,6 +581,7 @@ internal static class PracticeSandbox
                 return;
             }
             _state = PracticeState.Exiting;
+            _allowLiveAdvisor = false;
             _exitingToMenuOrTimeline = false;
             _sessionCts?.Cancel();
             ownedState = _ownedRunState;
@@ -590,6 +667,7 @@ internal static class PracticeSandbox
         }
 
         storeToDelete?.DeleteSessionDirectory();
+        SetAdvisorSettingsModelButtonsLocked(false);
         if (wasIsolated)
         {
             GD.Print($"[SpireReview] PracticeSandbox exited ({reason ?? "normal"}). Audit: {summary}");
@@ -606,6 +684,7 @@ internal static class PracticeSandbox
         _practiceStore = null;
         _practiceMigration = null;
         _practiceRunSaveManager = null;
+        _allowLiveAdvisor = false;
         _isIsolated = false;
         _state = PracticeState.Idle;
         _sessionId = "";
@@ -769,6 +848,9 @@ internal static class PracticeSandbox
         if (_isIsolated)
         {
             __instance.CombatReplayWriter.IsEnabled = false;
+            // Freeze live Advisor on every RunManager.Launch (including mid-practice SL) until
+            // context is re-established for the new RunState / episode.
+            _allowLiveAdvisor = false;
             // Keep RunState ownership up to date across mid-practice SL reloads.
             if (__result is not null)
             {
@@ -777,21 +859,227 @@ internal static class PracticeSandbox
                     if (_isIsolated)
                         _ownedRunState = __result;
                 }
+                PracticeRunLaunched?.Invoke(__result);
             }
         }
     }
 
-    private static bool BlockAdvisorLoopPrefix() => !_isIsolated;
+    private static void TryInstallFrameDumpTranspiler(Harmony harmony, MethodInfo stepMethod)
+    {
+        _frameDumpTranspilerVerified = false;
+        _frameDumpTranspilerError = "帧写入 Transpiler 尚未验证。";
+        try
+        {
+            var transpiler = AccessTools.Method(typeof(PracticeSandbox), nameof(SuppressAdvisorFrameDumpTranspiler))
+                ?? throw new MissingMemberException("找不到 SuppressAdvisorFrameDumpTranspiler。");
+            harmony.Patch(stepMethod, transpiler: new HarmonyMethod(transpiler));
+            if (_frameDumpTranspilerVerified)
+            {
+                _frameDumpTranspilerError = "";
+                GD.Print("[SpireReview] AdvisorLoop.Step frame-dump Transpiler verified and installed.");
+            }
+            else
+            {
+                _frameDumpTranspilerError = "帧写入 Transpiler 未能通过 IL 结构校验，练习实时推理已降级关闭。";
+                GD.PushWarning("[SpireReview] " + _frameDumpTranspilerError);
+            }
+        }
+        catch (Exception ex)
+        {
+            _frameDumpTranspilerVerified = false;
+            _frameDumpTranspilerError = $"帧写入 Transpiler 安装失败，练习实时推理已降级关闭：{ex.Message}";
+            GD.PushWarning("[SpireReview] " + _frameDumpTranspilerError);
+        }
+    }
 
-    private static bool BlockAdvisorAssistPrefix(ref bool __result)
+    public static bool AllowAdvisorFrameDump(bool configuredEnabled)
+    {
+        if (_isIsolated)
+        {
+            Interlocked.Increment(ref Audit.BlockedFrameDump);
+            return false;
+        }
+        return configuredEnabled;
+    }
+
+    private static IEnumerable<CodeInstruction> SuppressAdvisorFrameDumpTranspiler(IEnumerable<CodeInstruction> instructions)
+    {
+        // P2-5: Reset verification flag on every transpiler invocation so Harmony re-patching
+        // can never inherit a stale verified=true state.
+        _frameDumpTranspilerVerified = false;
+        var list = instructions.ToList();
+        var matches = new List<int>();
+        for (var i = 0; i < list.Count; i++)
+        {
+            var ins = list[i];
+            if ((ins.opcode == OpCodes.Callvirt || ins.opcode == OpCodes.Call) &&
+                ins.operand is MethodInfo mi &&
+                mi.Name == "get_DumpFrames" &&
+                mi.DeclaringType?.FullName == "SpireAdvisor.Config")
+            {
+                matches.Add(i);
+            }
+        }
+
+        if (matches.Count != 1)
+        {
+            GD.PushWarning($"[SpireReview] SuppressAdvisorFrameDumpTranspiler: 期望 1 处 get_DumpFrames，实际 {matches.Count} 处。");
+            return list;
+        }
+
+        var idx = matches[0];
+        if (idx + 1 >= list.Count)
+            return list;
+
+        var br = list[idx + 1];
+        if ((br.opcode != OpCodes.Brfalse && br.opcode != OpCodes.Brfalse_S) || br.operand is not System.Reflection.Emit.Label endLabel)
+        {
+            GD.PushWarning($"[SpireReview] SuppressAdvisorFrameDumpTranspiler: get_DumpFrames 后未紧邻 brfalse（实际 {br.opcode}）。");
+            return list;
+        }
+
+        var endIdx = list.FindIndex(idx + 2, ci => ci.labels.Contains(endLabel));
+        if (endIdx <= idx + 2)
+        {
+            GD.PushWarning("[SpireReview] SuppressAdvisorFrameDumpTranspiler: 未找到 brfalse 对应的跳转目标标签。");
+            return list;
+        }
+
+        var hasFramesLiteral = false;
+        var hasCreateDir = false;
+        var hasWriteAllBytes = false;
+        var hasClientPost = false;
+        for (var j = idx + 2; j < endIdx; j++)
+        {
+            var ins = list[j];
+            if (ins.opcode == OpCodes.Ldstr && ins.operand is string s && s == "frames")
+                hasFramesLiteral = true;
+            if ((ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt) && ins.operand is MethodInfo mi)
+            {
+                if (mi.DeclaringType == typeof(Directory) && mi.Name == nameof(Directory.CreateDirectory))
+                    hasCreateDir = true;
+                else if (mi.DeclaringType == typeof(File) && mi.Name == nameof(File.WriteAllBytes))
+                    hasWriteAllBytes = true;
+                else if (mi.DeclaringType == typeof(AdvisorClient) && mi.Name == nameof(AdvisorClient.Post))
+                    hasClientPost = true;
+            }
+        }
+
+        if (!hasFramesLiteral || !hasCreateDir || !hasWriteAllBytes || hasClientPost)
+        {
+            GD.PushWarning(
+                $"[SpireReview] SuppressAdvisorFrameDumpTranspiler: IL 块校验失败 " +
+                $"(frames={hasFramesLiteral}, createDir={hasCreateDir}, writeAllBytes={hasWriteAllBytes}, postInBlock={hasClientPost})。");
+            return list;
+        }
+
+        var filterMethod = AccessTools.Method(typeof(PracticeSandbox), nameof(AllowAdvisorFrameDump))
+            ?? throw new MissingMemberException("找不到 AllowAdvisorFrameDump。");
+        list.Insert(idx + 1, new CodeInstruction(OpCodes.Call, filterMethod));
+        _frameDumpTranspilerVerified = true;
+        return list;
+    }
+
+    private static bool BlockAlwaysInPracticePrefix() => !_isIsolated;
+
+    private static bool GateAdvisorLoopStepPrefix(object __instance)
+    {
+        if (__instance is not null)
+            Volatile.Write(ref _advisorLoopInstance, __instance);
+        return !_isIsolated || (_allowLiveAdvisor && _frameDumpTranspilerVerified);
+    }
+
+    private static bool GateAdvisorWhenFrozenPrefix() =>
+        !_isIsolated || (_allowLiveAdvisor && _frameDumpTranspilerVerified);
+
+    private static bool GateAdvisorPlayingPrefix() =>
+        !_isIsolated || (
+            _allowLiveAdvisor &&
+            _frameDumpTranspilerVerified &&
+            State == PracticeState.Playing &&
+            PracticeAdvisorController.State == AdvisorHandoffState.Live);
+
+    private static bool GateAutoPlayTickPrefix()
     {
         if (!_isIsolated)
+            return true;
+        if (!_allowLiveAdvisor ||
+            !_frameDumpTranspilerVerified ||
+            State != PracticeState.Playing ||
+            PracticeAdvisorController.State != AdvisorHandoffState.Live)
+            return false;
+        var run = RunManager.Instance;
+        if (run is null || run.HasRunEnded || run.DebugOnlyGetState() is null)
+            return false;
+        if (MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance?.Peek() is MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen.NGameOverScreen)
+            return false;
+        return true;
+    }
+
+    private static void AfterSettingsSetModelStatePostfix(object __instance)
+    {
+        if (_isIsolated && __instance is not null)
+            SetSettingsModelButtonsLocked(__instance, true);
+    }
+
+    private static void SetAdvisorSettingsModelButtonsLocked(bool locked)
+    {
+        try
+        {
+            var loop = Volatile.Read(ref _advisorLoopInstance);
+            var settings = loop is not null ? _loopSettingsField?.GetValue(loop) : null;
+            if (settings is not null)
+                Callable.From(() => SetSettingsModelButtonsLocked(settings, locked)).CallDeferred();
+        }
+        catch { }
+    }
+
+    private static void SetSettingsModelButtonsLocked(object settingsPanel, bool locked)
+    {
+        try
+        {
+            if (_settingsModelBtnsField?.GetValue(settingsPanel) is not System.Collections.IEnumerable btns)
+                return;
+            foreach (var item in btns)
+            {
+                if (item is Button btn && GodotObject.IsInstanceValid(btn))
+                    btn.Disabled = locked;
+            }
+        }
+        catch { }
+    }
+
+    private static bool BlockAutoPlayTaskPrefix(ref Task __result)
+    {
+        if (!_isIsolated)
+            return true;
+        __result = Task.CompletedTask;
+        return false;
+    }
+
+    private static bool BlockAutoPlayBoolTaskPrefix(ref Task<bool> __result)
+    {
+        if (!_isIsolated)
+            return true;
+        __result = Task.FromResult(false);
+        return false;
+    }
+
+    private static void AfterAdvisorPollReplyPostfix(object __instance)
+    {
+        if (_isIsolated && _allowLiveAdvisor && _frameDumpTranspilerVerified && __instance is not null)
+            AdvisorPollReplyObserver?.Invoke(__instance);
+    }
+
+    private static bool GateAdvisorAssistPrefix(ref bool __result)
+    {
+        if (!_isIsolated || (_allowLiveAdvisor && _frameDumpTranspilerVerified))
             return true;
         __result = false;
         return false;
     }
 
-    private static bool BlockAdvisorPostPrefix(Request __0)
+    private static bool GateAdvisorPostPrefix(Request __0)
     {
         if (!_isIsolated)
             return true;
@@ -800,6 +1088,28 @@ internal static class PracticeSandbox
             string.Equals(op, "health", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(op, "list_models", StringComparison.OrdinalIgnoreCase))
             return true;
+
+        if (_allowLiveAdvisor && _frameDumpTranspilerVerified && __0 is not null)
+        {
+            var interceptor = AdvisorPostInterceptor;
+            if (interceptor is not null)
+                return interceptor(__0);
+        }
+
+        Interlocked.Increment(ref Audit.BlockedAdvisorPost);
+        return false;
+    }
+
+    private static bool GateAdvisorControlPostPrefix(Request __0)
+    {
+        if (!_isIsolated)
+            return true;
+        var op = __0?.Header is not null ? (string?)__0.Header["op"] : null;
+        if (string.Equals(op, "list_models", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(op, "ping", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(op, "health", StringComparison.OrdinalIgnoreCase))
+            return true;
+        // Block select_model / reload from Advisor Settings panel during practice isolation.
         Interlocked.Increment(ref Audit.BlockedAdvisorPost);
         return false;
     }
