@@ -59,6 +59,68 @@ def cancelled_choices(records, schema):
     return cancelled
 
 
+def _shop_result_after_map(records, index, schema, waits):
+    """A shop step can be recorded twice around an uncommitted map preview.
+
+    The action log is keyed by step, so the purchase is attached to the first
+    copy. Only cross adjacent, proven round trips to that exact shop state.
+    """
+    from shop_branches import shop_source
+
+    start, _, _, before, _, action = records[index]
+    source = shop_source(before, action)
+    digest = getattr(before, "relic_digest", None)
+    seats = before.table(schema.Table.SEATS)
+    if source is None or not digest or len(seats) != 1:
+        return None
+
+    def continuous(pos):
+        serial, _, _, frame, _, _ = records[pos]
+        return (serial == start + pos - index and same_location(before, frame, schema)
+                and not frame.gvals[schema.G.IN_COMBAT] and frame.vocab_hash == before.vocab_hash)
+
+    pos = index + 1
+    while pos < len(records) and records[pos][3].kind == schema.Kind.MAP:
+        if pos + 2 >= len(records) or not continuous(pos) or not continuous(pos + 1):
+            return None
+        _, _, auto, preview, log, picked = records[pos]
+        _, _, returned_auto, returned, returned_log, returned_pick = records[pos + 1]
+        if (auto or log or picked != -1 or returned_auto or returned_log or returned_pick != -1
+                or preview.step_id != before.step_id + 1 or returned.step_id != before.step_id
+                or getattr(preview, "relic_digest", None) != digest
+                or preview.table(schema.Table.SEATS).tobytes() != seats.tobytes()
+                or state_key(returned, schema) != state_key(before, schema)):
+            return None
+        pos += 2
+
+    # Never search ahead for a matching purchase. Only ordinary child menus
+    # may precede the result, which still needs exact native replay for scoring.
+    for cursor in range(pos, len(records)):
+        serial, _, _, after, _, _ = records[cursor]
+        if not continuous(cursor):
+            return None
+        if waits(before, action, after):
+            continue
+        if (after.kind != schema.Kind.SHOP or not getattr(after, "relic_digest", None)
+                or cursor == pos and after.step_id != before.step_id + 1):
+            return None
+        row, option = source
+        col = schema.OptionCol
+        old, new = before.table(schema.Table.OPTIONS), after.table(schema.Table.OPTIONS)
+        balance = after.table(schema.Table.SEATS)
+        price = int(option[col.PRICE])
+        if (new.shape != old.shape or len(balance) != 1 or price < 0
+                or seats[0, schema.SeatCol.GOLD] - balance[0, schema.SeatCol.GOLD] != price
+                or not (option[col.FLAGS] & schema.OptionFlag.STOCKED)):
+            return None
+        changed = (old[:, col.FLAGS] ^ new[:, col.FLAGS]) & schema.OptionFlag.STOCKED
+        if (changed.nonzero()[0].tolist() != [row]
+                or any(option[k] != new[row, k] for k in (col.KIND, col.POS, col.KEY_ID))):
+            return None
+        return serial
+    return None
+
+
 def resolve_choices(records, schema, waits, previews=()):
     """Return completion/cancellation and the exact result serial for each opening action.
 
@@ -77,6 +139,11 @@ def resolve_choices(records, schema, waits, previews=()):
             resolved[serial] = ChoiceFlow("cancelled")
             continue
         resolved[serial] = ChoiceFlow("incomplete")
+        if kind == "SHOP" and i + 1 < len(records) and records[i + 1][3].kind == schema.Kind.MAP:
+            result = _shop_result_after_map(records, i, schema, waits)
+            if result is not None:
+                resolved[serial] = ChoiceFlow("completed", result)
+            continue
         for next_serial, _, _, following, _, _ in records[i + 1:]:
             if not same_location(before, following, schema):
                 break

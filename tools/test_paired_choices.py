@@ -16,6 +16,36 @@ def estimate(simulate, legal=(0, 1)):
 
 
 class SamplingTests(unittest.TestCase):
+    def test_death_counts_as_zero_without_hiding_other_estimates(self):
+        status, scores = estimate(lambda i, seed: (room_replay.DEATH if i else .126, []))
+        self.assertEqual(status, "stable")
+        self.assertEqual(scores, {0: [.126] * 4, 1: [0.] * 4})
+        self.assertEqual([v.death_samples for v in scores.values()], [0, 4])
+        self.assertEqual(estimate(lambda i, seed: (room_replay.DEATH, []) if i else None), ("failed", {}))
+
+    def test_mixed_deaths_do_not_label_a_model_zero_as_death(self):
+        n = 0
+        def simulate(i, seed):
+            nonlocal n
+            if not i:
+                return 0., []
+            n += 1
+            return (room_replay.DEATH if n % 2 else .6), []
+
+        _, scores = estimate(simulate)
+        self.assertEqual(scores[0].death_samples, 0)
+        self.assertEqual(scores[1].death_samples, len(scores[1]) // 2)
+        self.assertAlmostEqual(room_replay.fmean(scores[1]), .3)
+
+    def test_terminal_branch_never_asks_model_for_missing_frame(self):
+        replay = object.__new__(room_replay.RoomReplay)
+        replay._native = Mock(side_effect=[room_replay.DEATH, None])
+        backend = Mock()
+        args = (backend, "save", [], 1, 42, None, "context", 1, "REGENT", "test", {})
+        self.assertEqual(replay._score_branch(*args), (room_replay.DEATH, []))
+        self.assertIsNone(replay._score_branch(*args))
+        backend.evaluate.assert_not_called()
+
     def test_gold_gain_requires_complete_equal_positive_samples(self):
         self.assertEqual(room_replay.consistent_gold_gain([15] * 4, 4), 15)
         for changes in ([0] * 4, [-15] * 4, [15, 14, 15, 15], [15] * 3, [None] * 4, []):

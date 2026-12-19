@@ -30,10 +30,12 @@ def certified_frame(frame, evidence, backend, vocab=None):
     if vocab is None or len(owned) != len(ids) or len(ids) != len(counters):
         return frame
     changes = {}
+    seen = set()
     for r in owned:
         pos = int(r[schema.RelicCol.POS])
-        if not 0 <= pos < len(ids) or vocab.name("relic", int(r[schema.RelicCol.RELIC_ID])) != ids[pos]:
+        if pos in seen or not 0 <= pos < len(ids) or vocab.name("relic", int(r[schema.RelicCol.RELIC_ID])) != ids[pos]:
             return frame
+        seen.add(pos)
         raw, stable = int(r[schema.RelicCol.COUNTER]), counters[pos]
         if type(stable) is not int or (raw < 0) != (stable < 0):
             return frame

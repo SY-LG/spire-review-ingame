@@ -179,6 +179,71 @@ class RouteTests(unittest.TestCase):
                 self.assertNotIn("route_options", rows[0])
 
 
+class ShopMapTests(unittest.TestCase):
+    def purchase(self, visits=1, price=25):
+        before = record(1, 'SHOP', 'stock')
+        records = [before]
+        for _ in range(visits):
+            for kind in ('MAP', 'SHOP'):
+                r = record(len(records) + 1, kind, 'stock')
+                r[3].step_id = 2 if kind == 'MAP' else 1
+                records.append((*r[:4], {}, -1))
+        result = record(len(records) + 1, 'SHOP', 'sold', 'PROCEED', evidence='new')
+        result[3].step_id = 2
+        records.append(result)
+        for r in records:
+            frame = r[3]
+            seats = np.zeros((1, s.N_COLS[s.Table.SEATS]), dtype='<i4')
+            seats[0, s.SeatCol.GOLD] = 100 - (price if r is result else 0)
+            options = np.zeros((2, s.N_COLS[s.Table.OPTIONS]), dtype='<i4')
+            options[:, s.OptionCol.POS] = [0, 1]
+            options[:, s.OptionCol.FLAGS] = s.OptionFlag.STOCKED
+            options[:, s.OptionCol.PRICE] = price
+            if r is result:
+                options[1, s.OptionCol.FLAGS] = 0
+            tables = {s.Table.SEATS: seats, s.Table.OPTIONS: options}
+            frame.table = lambda t, get=frame.table, data=tables: data[t] if t in data else get(t)
+            frame.table(s.Table.ACTIONS)[0, [s.ActionCol.SRC_TABLE, s.ActionCol.SRC_ROW]] = s.Table.OPTIONS, 1
+        return records
+
+    def test_sale_after_map_uses_only_the_verified_result_once(self):
+        for visits, price in ((1, 25), (2, 0)):
+            records = self.purchase(visits, price)
+            self.assertEqual(flows(records)[1].end, len(records))
+            with patch.object(Backend, 'vocab', return_value=SimpleNamespace(name=lambda *_: 'CARD')):
+                for deferred in (False, True):
+                    rows, jobs, errors = scan(records, deferred=deferred)
+                    self.assertEqual(errors, [])
+                    self.assertEqual(jobs, [(1, len(records))])
+                    choices = [p for p in timeline(rows, [])[0] if p.get('review_kind') == 'choice']
+                    self.assertEqual([(p['gold_before'], p['gold_after']) for p in choices], [(100, 100 - price)])
+
+    def test_reject_unproven_or_interrupted_return(self):
+        for at, name, value in ((1, 'relic_digest', None), (1, 'episode_id', 2), (2, 'step_id', 2),
+                                (2, 'payload', b'changed'), (2, 'relic_digest', 'changed'), (3, 'step_id', 3)):
+            records = self.purchase()
+            setattr(records[at][3], name, value)
+            self.assertEqual(flows(records)[1].status, 'incomplete')
+        for at in (1, 2):
+            records = self.purchase()
+            records[at] = (*records[at][:4], {'chosen': 0}, 0)
+            self.assertEqual(flows(records)[1].status, 'incomplete')
+            self.assertEqual(flows(self.purchase()[:at + 1])[1].status, 'incomplete')
+
+    def test_reject_wrong_slot_payment_and_later_sale(self):
+        for sold in ([], [0], [0, 1]):
+            records = self.purchase()
+            options = records[-1][3].table(s.Table.OPTIONS)
+            options[:, s.OptionCol.FLAGS] = s.OptionFlag.STOCKED
+            options[sold, s.OptionCol.FLAGS] = 0
+            self.assertEqual(flows(records)[1].status, 'incomplete')
+        records = self.purchase()
+        records[-1][3].table(s.Table.SEATS)[0, s.SeatCol.GOLD] += 1
+        valid = self.purchase()[-1]
+        records.append((5, *valid[1:]))
+        self.assertEqual(flows(records)[1].status, 'incomplete')
+
+
 class ChoiceFlowTests(unittest.TestCase):
     def test_forced_event_does_not_report_a_missing_alternative(self):
         before = record(1, "EVENT", "entry")[3]

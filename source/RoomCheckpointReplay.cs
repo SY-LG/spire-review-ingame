@@ -28,6 +28,7 @@ public static class RoomCheckpointReplay
                 var data = request.RootElement;
                 var source = data.GetProperty("save").GetString()!;
                 melted.Disabled = data.GetProperty("disabledMelted").Deserialize<MeltedSlot[]>()!;
+                var counters = data.GetProperty("counterStates").Deserialize<CounterState[]>()!;
                 var prefix = data.GetProperty("actions").EnumerateArray().Select(item => item.GetInt32()).ToArray();
                 var fork = data.GetProperty("fork").GetInt32();
                 var seed = data.GetProperty("seed").GetUInt64();
@@ -40,6 +41,11 @@ public static class RoomCheckpointReplay
                 string? error = null;
                 var policy = new ReplayPolicy(decision =>
                 {
+                    // The saved counter and the transient activation indicator are
+                    // distinct. Restore only the observed room entry, before any
+                    // actions or forks. Later changes belong to the game itself.
+                    if (step == 0 && counters.Length != 0)
+                        RestoreCounters(decision, counters);
                     encoder.EncodeDecision(decision, 1, step, 0);
                     if (step == prefix.Length)
                     {
@@ -76,7 +82,14 @@ public static class RoomCheckpointReplay
                 var options = new EpisodeOptions { AutoSingle = false, AutoGold = false, AllowAbandon = false,
                     MaxPolicyDecisions = prefix.Length + 2 };
                 var result = session.RunEpisode(spec, policy, options);
-                Respond(output, frame, error ?? (frame is null ? result.Abort?.Signature ?? "run ended before next decision" : null), evidence);
+                // Only an executed branch with a confirmed single-player death is a scored terminal.
+                // A missing observation can also mean an abort, truncation or an incomplete prefix.
+                bool death = frame is null && error is null && fork >= 0 && fork < prefix.Length
+                    && step == prefix.Length && result.Outcome == EpisodeOutcome.Loss
+                    && result.Abort is null && result.FinalHps is [<= 0];
+                if (frame is null && !death)
+                    error ??= result.Abort?.Signature ?? "run ended before next decision";
+                Respond(output, frame, error, evidence, death);
             }
             catch (Exception exception)
             {
@@ -86,12 +99,37 @@ public static class RoomCheckpointReplay
         return 0;
     }
 
-    private static void Respond(TextWriter output, byte[]? frame, string? error, RelicEvidence? evidence = null)
+    private static void Respond(TextWriter output, byte[]? frame, string? error, RelicEvidence? evidence = null,
+        bool death = false)
     {
-        output.WriteLine("@room-replay " + JsonSerializer.Serialize(new { frame, error, evidence }));
+        output.WriteLine("@room-replay " + JsonSerializer.Serialize(new { frame, error, evidence, death }));
     }
 
     private sealed record MeltedSlot(int pos, string id);
+
+    private sealed record CounterState(int pos, string id, int counter, string was, string status, string digest);
+
+    private static void RestoreCounters(Decision decision, CounterState[] states)
+    {
+        var player = decision.Episode.Run.Players.Single();
+        var evidence = RelicEvidence.Capture(player)
+            ?? throw new InvalidDataException("Missing relic evidence at room entry.");
+        foreach (var state in states)
+        {
+            if (state.digest != evidence.digest || (uint)state.pos >= (uint)evidence.ids.Length ||
+                state.id != evidence.ids[state.pos] || state.counter < 0 || state.counter != evidence.counters[state.pos])
+                throw new InvalidDataException("Relic counter does not match the checkpoint.");
+            var relic = player.Relics[state.pos];
+            if (relic.IsMelted || relic.Status.ToString() != state.was)
+                throw new InvalidDataException("Unexpected relic state at room entry.");
+            relic.Status = (relic.Status, state.status) switch
+            {
+                (RelicStatus.Active, nameof(RelicStatus.Normal)) => RelicStatus.Normal,
+                (RelicStatus.Normal, nameof(RelicStatus.Active)) => RelicStatus.Active,
+                _ => throw new InvalidDataException("Invalid relic activation change.")
+            };
+        }
+    }
 
     // Saves persist IsMelted but not the runtime Status. Some relics reset to
     // Normal after melting. Only restore Disabled when recorded at room start.

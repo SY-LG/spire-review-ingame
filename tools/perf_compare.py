@@ -170,22 +170,6 @@ def choice_ranking(report):
     return sorted(ranked, key=lambda item: -item[1])
 
 
-def _drops(rows, combat):
-    """Recompute curve or combat drops from consecutive comparable frames."""
-    result = []
-    for left, right in zip(rows, rows[1:]):
-        if any(left[k] != right[k] for k in ("continuity", "model")):
-            continue
-        if combat:
-            if not left["combat"] or not left["chosen"] or left["session"] != right["session"]:
-                continue
-            if left["floor"] != right["floor"] or (right["combat"] and left["won"] != right["won"]):
-                continue
-        if _prob(left["pwin"]) and _prob(right["pwin"]) and left["pwin"] > right["pwin"]:
-            result.append((left["id"], right["id"], left["pwin"], right["pwin"], left["pwin"] - right["pwin"]))
-    return sorted(result, key=lambda row: -row[-1])
-
-
 def validate_report(report) -> list[str]:
     """Check invariants without relying on agreement between two implementations."""
     errors = []
@@ -197,11 +181,21 @@ def validate_report(report) -> list[str]:
             return ["缺少节点、决策或模型"]
         frames = {}
         seen = set()
+        previous = None
         for row in report["decisions"]:
             path = "决策" + _where(row)
-            if row["id"] in frames or row["id"] != f"{row['session']}:{row['serial']}":
+            expected = f"{row['session']}:{row['serial']}"
+            if row.get("reconstructed"):
+                seq = row["combat_seq"]
+                if (not row["combat"] or type(seq) is not int or seq <= 1 or not previous
+                        or previous.get("combat_seq") != seq - 1
+                        or any(previous[k] != row[k] for k in ("floor", "session", "serial"))):
+                    errors.append(path + " 补算步骤与实战操作不连续")
+                expected += f"/action/{seq}"
+            if row["id"] in frames or row["id"] != expected:
                 errors.append(path + " 重复或错误的录制编号")
             frames[row["id"]] = row
+            previous = row
             if not _prob(row["pwin"]) or row["model"] not in report["model"] or row["model"] == "Advisor 对局日志":
                 errors.append(path + " 缺少模型估值或胜率越界")
             for option in row["top"]:
@@ -237,11 +231,6 @@ def validate_report(report) -> list[str]:
                         _choice_loss({**p, **p["initial"]})
                 except ValueError as exc:
                     errors.append(path + " " + str(exc))
-        for key, rows in (("combat_drops", report["decisions"]), ("run_drops", report["points"])):
-            path = key
-            actual = [(r["id"], r["after"], r["before"], r["value"], r["loss"]) for r in report[key]]
-            if _drops(rows, key == "combat_drops") != actual:
-                errors.append(key + " 降幅、动作配对或排名不符")
         if [p["battle"] for p in report["points"] if p.get("review_kind") == "fight"] != report["battles"]:
             errors.append("战斗汇总与节点明细不符")
     except (KeyError, TypeError, IndexError, AttributeError, ValueError) as exc:

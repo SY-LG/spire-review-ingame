@@ -149,6 +149,24 @@ class PracticeSpecTests(unittest.TestCase):
             self.assertEqual(spec_burst["combat"]["targetSeq"], 1)
             self.assertEqual(spec_burst["combat"]["boundaryKind"], "BeforeAction")
             self.assertEqual(spec_burst["combat"]["prefixActions"], [])
+            self.assertFalse(spec_burst["combat"]["replayBurst"])
+            second = practice_spec.build_practice_spec(
+                run_path, kind="combat", floor=2, turn=1, target_seq=2,
+                advisor_session="s1", advisor_serial=101, archive_dir=ckpt_dir, actions_path=actions_log,
+            )
+            self.assertTrue(second["ok"], second)
+            self.assertEqual(second["combat"]["targetSeq"], 2)
+            self.assertEqual([a["seq"] for a in second["combat"]["prefixActions"]], [1])
+            self.assertTrue(second["combat"]["replayBurst"])
+            self.assertEqual(second["expectedState"]["energy"], 2)
+            for wrong in ({"advisor_session": "another"}, {"advisor_serial": 102}, {"turn": 2}):
+                identity = dict(advisor_session="s1", advisor_serial=101, turn=1)
+                identity.update(wrong)
+                invalid = practice_spec.build_practice_spec(
+                    run_path, kind="combat", floor=2, target_seq=2, **identity,
+                    archive_dir=ckpt_dir, actions_path=actions_log,
+                )
+                self.assertFalse(invalid["ok"])
 
             spec_pending = practice_spec.build_practice_spec(
                 run_path, kind="combat", floor=2, turn=1, advisor_session="s1", advisor_serial=102,
@@ -156,6 +174,8 @@ class PracticeSpecTests(unittest.TestCase):
             )
             self.assertTrue(spec_pending["ok"])
             self.assertEqual(spec_pending["combat"]["targetSeq"], 3)
+            self.assertTrue(spec_pending["combat"]["advisorError"])
+            self.assertEqual(spec_pending["advisorSerial"], 0)
             self.assertEqual(spec_pending["combat"]["boundaryKind"], "PendingChoice")
             self.assertEqual([a["seq"] for a in spec_pending["combat"]["prefixActions"]], [1, 2])
 
@@ -181,7 +201,7 @@ class PracticeSpecTests(unittest.TestCase):
                 {"seq": 2, "seed": "SEED123", "start": 1700000000, "floor": 2, "type": "card", "id": "HOLOGRAM", "session": "s1", "open_frame": 202, "card_frame": 203, "time": 2, "cards": [{"id": "HOLOGRAM", "upgrade": 0}]},
                 {"seq": 3, "seed": "SEED123", "start": 1700000000, "floor": 2, "type": "card", "id": "DEFRAGMENT", "session": "s1", "open_frame": 205, "card_frame": 206, "time": 3, "cards": [{"id": "DEFRAGMENT", "upgrade": 0}]},
             ]
-            reward_log.write_text("\n".join(json.dumps(r) for r in r_recs) + "\n", encoding="utf-8")
+            reward_log.write_text("\n".join(json.dumps(dict(r, instance="test")) for r in r_recs) + "\n", encoding="utf-8")
 
             # Create matching target frame file for s1:206 so post_room frame existence check passes
             frames_dir = root / "frames"
@@ -287,7 +307,7 @@ class PracticeSpecTests(unittest.TestCase):
             # Rerolled prior reward must fail explicitly
             rw_reroll = root / "rw_reroll.jsonl"
             rw_reroll.write_text(
-                json.dumps({"seq": 1, "seed": "SEED123", "start": 1700000000, "floor": 2, "type": "card", "rerolled": True, "session": "s1", "open_frame": 200, "card_frame": 201, "cards": [{"id": "STRIKE", "upgrade": 0}]}) + "\n",
+                json.dumps({"instance": "test", "time": 1, "seq": 1, "seed": "SEED123", "start": 1700000000, "floor": 2, "type": "card", "rerolled": True, "session": "s1", "open_frame": 200, "card_frame": 201, "cards": [{"id": "STRIKE", "upgrade": 0}]}) + "\n",
                 encoding="utf-8",
             )
             spec_rr = practice_spec.build_practice_spec(
@@ -300,7 +320,7 @@ class PracticeSpecTests(unittest.TestCase):
             # Multi-card prior reward must fail explicitly
             rw_multi = root / "rw_multi.jsonl"
             rw_multi.write_text(
-                json.dumps({"seq": 1, "seed": "SEED123", "start": 1700000000, "floor": 2, "type": "card", "rerolled": False, "session": "s1", "open_frame": 200, "card_frame": 201, "cards": [{"id": "STRIKE", "upgrade": 0}, {"id": "DEFEND", "upgrade": 0}]}) + "\n",
+                json.dumps({"instance": "test", "time": 1, "seq": 1, "seed": "SEED123", "start": 1700000000, "floor": 2, "type": "card", "rerolled": False, "session": "s1", "open_frame": 200, "card_frame": 201, "cards": [{"id": "STRIKE", "upgrade": 0}, {"id": "DEFEND", "upgrade": 0}]}) + "\n",
                 encoding="utf-8",
             )
             spec_mp = practice_spec.build_practice_spec(

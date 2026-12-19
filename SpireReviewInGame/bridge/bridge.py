@@ -116,6 +116,12 @@ def analyze_run(args, progress):
         return data
     if data.get("replay_failure") and previous is not None:
         return data
+    if previous is not None:
+        # A temporary replay failure must not overwrite a more complete saved timeline.
+        verified = {row["id"] for row in previous["decisions"] if row.get("reconstructed")}
+        if verified.difference(row["id"] for row in data["decisions"]):
+            data["warnings"].insert(0, "本次未能验证全部补算步骤，已保留先前保存的报告。")
+            return data
     try:
         if saved_reports.path_for(args.run) == destination:
             return saved_reports.save(destination, data)
@@ -151,9 +157,9 @@ def _resolve_vocab_dir(mod_dir: Path, engine_dir: Path, *, prefer_advisor: bool 
     raise RuntimeError(f"找不到 SpireNet 词表目录（已检查：{tried}）")
 
 
-def _resolve_combat_engine(mod_dir: Path):
+def _resolve_combat_engine(mod_dir: Path, engine_dir=None):
     """Locate dotnet, SpireHost.dll, game dir, and vocab dir from deployed mod or env."""
-    engine_dir = room_replay.ENGINE
+    engine_dir = engine_dir or room_replay.ENGINE
     dotnet = engine_dir / "dotnet" / "dotnet.exe"
     if not dotnet.is_file():
         dotnet_cfg = mod_dir / "bridge" / "dotnet.path"
@@ -191,6 +197,7 @@ def _load_combat_context(run_path: Path, floor: int):
     candidates = combat_replay.find_combat_checkpoint(archive, attempt["act"], floor)
     if not candidates:
         raise RuntimeError(f"第 {floor} 层缺少进房存档，无法重放战斗。")
+    attempt = combat_replay.prepare_queued_potions(attempt, review.ADVISOR / "frames")
     return run, attempt, candidates[0]
 
 
@@ -624,6 +631,7 @@ def main():
     parser.add_argument("--open-shop", action="store_true")
     parser.add_argument("--step", type=int, default=0)
     parser.add_argument("--target-seq", type=int, default=0)
+    parser.add_argument("--attempt-id", default="")
     parser.add_argument("--advisor-session", default="")
     parser.add_argument("--advisor-serial", type=int, default=0)
     parser.add_argument("--review-source", default="")
@@ -704,6 +712,9 @@ def main():
             advisor_session=args.advisor_session,
             floor=args.floor,
             target_serial=args.advisor_serial,
+            run_path=args.run,
+            target_seq=args.target_seq,
+            attempt_id=args.attempt_id,
             zero_prefix=args.zero_prefix,
             timeout_sec=args.timeout,
         )

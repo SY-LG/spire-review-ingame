@@ -54,9 +54,11 @@ def _classify_relic_counter_diff(host_raw: bytes, rec_raw: bytes) -> str | None:
         return None
     try:
         from spire.proto import parse_frame
-        from spire.schema import DIR_OFFSET, DIR_STRIDE, RelicCol, RelicFlag, Table, WORD
-        hf = parse_frame(host_raw)
-        rf = parse_frame(rec_raw)
+        from spire.schema import DIR_OFFSET, DIR_STRIDE, ItemZone, RelicCol, RelicFlag, Table, WORD
+        hf = parse_frame(host_raw, verify_hashes=True)
+        rf = parse_frame(rec_raw, verify_hashes=True)
+        if (hf.vocab_hash, hf.catalog_hash) != (rf.vocab_hash, rf.catalog_hash):
+            return None
         relic_tid = int(Table.RELICS)
         ht = hf.table(relic_tid)
         rt = rf.table(relic_tid)
@@ -86,7 +88,7 @@ def _classify_relic_counter_diff(host_raw: bytes, rec_raw: bytes) -> str | None:
         for r in range(ht.shape[0]):
             for c in range(ht.shape[1]):
                 if int(ht[r, c]) != int(rt[r, c]):
-                    if c != counter_col:
+                    if c != counter_col or ht[r, RelicCol.ZONE] != ItemZone.OWNED:
                         return None
                     if int(ht[r, status_col]) != int(rt[r, status_col]):
                         return None
@@ -108,8 +110,105 @@ def _classify_relic_counter_diff(host_raw: bytes, rec_raw: bytes) -> str | None:
         return None
 
 
-def _is_transient_relic_counter_diff(host_raw: bytes, rec_raw: bytes) -> bool:
-    return _classify_relic_counter_diff(host_raw, rec_raw) is not None
+def _verified_counter_change(kind, *, next_match, end_relic_verified):
+    return kind == "melted" or (kind == "transient" and (next_match or end_relic_verified))
+
+
+def verified_combat_frame(host_raw: bytes, recorded_raw: bytes, *,
+                          next_match=False, end_relic_verified=False) -> bool:
+    """Only accept delayed resets with an independent later or terminal witness."""
+    if len(host_raw) <= 64 or len(recorded_raw) <= 64:
+        return False
+    if host_raw[64:] == recorded_raw[64:]:
+        return True
+    kind = _classify_relic_counter_diff(host_raw, recorded_raw)
+    return _verified_counter_change(kind, next_match=next_match, end_relic_verified=end_relic_verified)
+
+
+def _frame_paths(folder: Path, serial: int) -> list[Path]:
+    return list(folder.glob(f"{serial:05d}-*.bin")) or list(folder.glob(f"{serial:06d}-*.bin"))
+
+
+def _queued_selection(choice, use, after, frames_root, decoder):
+    """Require one continuous selection, a queued use, and a separate post-use decision."""
+    session, serial = choice.get("session"), choice.get("serial")
+    cards = (choice.get("data") or {}).get("combatCards")
+    data = use.get("data") or {}
+    slot = data.get("slot")
+    if (not session or Path(session).name != session or session in (".", "..")
+            or not isinstance(cards, list) or not cards or not serial or serial <= len(cards)
+            or not isinstance(slot, int) or slot < 0 or not data.get("potionId")
+            or not after or after.get("serial") != serial + 1
+            or any(a.get(k) != choice.get(k) for a in (use, after) for k in ("session", "floor", "round"))
+            or use["seq"] != choice["seq"] + 1 or after["seq"] != use["seq"] + 1):
+        raise ValueError("选牌与用药的记录不连续，无法核对用药后的局面")
+
+    s = decoder.schema
+    col = s.PotionCol
+    queued_from = None
+    hashes = []
+    for pick, number in enumerate(range(serial - len(cards), serial + 2)):
+        paths = _frame_paths(frames_root / session, number)
+        if len(paths) != 1:
+            raise ValueError(f"画面 {number} 缺失或存在多份")
+        raw = paths[0].read_bytes()
+        frame = decoder.parse(raw, verify_hashes=True)
+        g = frame.gvals
+        if (not g[s.G.IN_COMBAT] or g[s.G.TOTAL_FLOOR] != choice["floor"]
+                or g[s.G.COMBAT_ROUND] != choice["round"]):
+            raise ValueError(f"画面 {number} 的楼层或回合不符")
+        hashes.append(hashlib.sha256(raw[64:]).hexdigest())
+        if number > serial:
+            if frame.kind != s.Kind.COMBAT:
+                raise ValueError("缺少用药后的独立战斗画面")
+            break
+        if frame.kind != s.Kind.CARD_SELECT or g[s.G.SEL_COUNT] != pick:
+            raise ValueError(f"画面 {number} 的选牌进度不符")
+        rows = [p for p in frame.table(s.Table.POTIONS)
+                if p[col.SEAT] == 0 and p[col.ZONE] == s.ItemZone.OWNED and p[col.SLOT] == slot]
+        if len(rows) != 1 or decoder.vocab().name("potion", int(rows[0][col.POTION_ID])) != data["potionId"]:
+            raise ValueError(f"画面 {number} 的药水或槽位不符")
+        if int(rows[0][col.FLAGS]) & s.PotionFlag.QUEUED:
+            if queued_from is None:
+                queued_from = pick
+        elif queued_from is not None:
+            raise ValueError(f"画面 {number} 的药水已退出队列")
+    if queued_from is None:
+        raise ValueError("实战画面没有记录这瓶药水进入队列")
+    # Only the start index affects simulation. Hashes bind the verification window to the cache key.
+    return dict(choice, queuedFromPick=queued_from, queuedFrameHashes=hashes)
+
+
+def prepare_queued_potions(attempt: dict, frames_root: Path) -> dict:
+    """Annotate an in-memory copy only. Do not change the recorded actions or other combats."""
+    actions = attempt["actions"]
+    updated = None
+    for i, (choice, use) in enumerate(zip(actions, actions[1:])):
+        if (choice.get("verb") != "choice_result" or use.get("verb") != "use_potion"
+                or choice.get("serial") != use.get("serial") or choice.get("session") != use.get("session")):
+            continue
+        try:
+            if updated is None:
+                updated = actions.copy()
+                decoder = review.RecordingBackend(review.search_game())
+            after = actions[i + 2] if i + 2 < len(actions) else None
+            updated[i] = _queued_selection(choice, use, after, frames_root, decoder)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError) as exc:
+            raise RuntimeError(f"无法核对选牌期间的用药（第 {choice.get('round')} 回合）{exc}") from exc
+    return dict(attempt, actions=updated) if updated is not None else attempt
+
+
+def _required_queue_frames(attempt):
+    # A shared/missing serial or an unrelated transient exception must never satisfy this proof.
+    required = {}
+    for choice in (attempt or {}).get("actions", ()):
+        if "queuedFromPick" not in choice:
+            continue
+        first = choice["serial"] - len(choice["data"]["combatCards"])
+        for number, sha in enumerate(choice["queuedFrameHashes"], first):
+            seq = choice["seq"] if number <= choice["serial"] else choice["seq"] + 2
+            required[choice["session"], number] = (seq, sha)
+    return required
 
 
 def verify_frame_digests(
@@ -119,17 +218,21 @@ def verify_frame_digests(
     *,
     end_relic_verified: bool = False,
     stale_begin_key: tuple[str, int] | None = None,
+    required: dict | None = None,
 ) -> dict:
     """L3 verification: compare SpireHost frame body SHA-256 against recorded Advisor .bin frames.
 
     Only checks actions whose (session, serial) is unique within this combat, avoiding false
     positives when fast consecutive inputs share one Advisor polling serial or when a fast T1
     action inherited the stale pre-combat serial recorded at combat_begin.
-    Tolerates single-frame live-game relic visual reset lag (COUNTER > 0 -> 0 with identical STATUS
-    and every other byte identical) ONLY when a subsequent frame converges back to bit-for-bit match.
+    Require exact convergence after a delayed relic display reset. For a final decision,
+    the independently recorded end-of-combat relic state can supply that proof.
     """
+    pending = dict(required or {})
     if frames_root is None or not frames_root.is_dir():
-        return {"checked": 0, "matched": 0, "missing": len(frame_digests), "skipped_shared": 0, "skipped_stale": 0, "transient_relic": 0, "mismatched": []}
+        frame_digests, unavailable = [], len(frame_digests)
+    else:
+        unavailable = 0
 
     serial_counts = Counter(
         (str(item.get("session") or ""), int(item.get("serial") or 0))
@@ -152,7 +255,7 @@ def verify_frame_digests(
     matched = 0
     mismatched: list[dict] = []
     transient_candidates: list[tuple[int, dict]] = []
-    missing = 0
+    missing = unavailable
     skipped_shared = 0
     skipped_stale = 0
     results_seq: list[bool] = []  # True for exact match at each checked index
@@ -173,10 +276,9 @@ def verify_frame_digests(
         if not sess_dir.is_dir():
             missing += 1
             continue
-        matches = list(sess_dir.glob(f"{serial:05d}-*.bin"))
-        if not matches:
-            matches = list(sess_dir.glob(f"{serial:06d}*.bin"))
-        if not matches:
+        matches = _frame_paths(sess_dir, serial)
+        key = session, serial
+        if not matches or (key in pending and len(matches) != 1):
             missing += 1
             continue
         bin_path = matches[0]
@@ -187,7 +289,13 @@ def verify_frame_digests(
         rec_sha = hashlib.sha256(raw[64:]).hexdigest()
         chk_idx = checked
         checked += 1
-        if rec_sha == host_sha:
+        if key in pending:
+            exact = rec_sha == host_sha and pending[key] == (item.get("seq"), host_sha)
+            results_seq.append(exact)
+            if exact:
+                del pending[key]
+                matched += 1
+        elif rec_sha == host_sha:
             matched += 1
             results_seq.append(True)
         else:
@@ -197,18 +305,21 @@ def verify_frame_digests(
             kind = _classify_relic_counter_diff(host_raw, raw) if host_raw is not None else None
             if kind == "melted":
                 # Dead pre-melt counter on an already-melted wax relic; persists harmlessly across the combat
-                results_seq[-1] = True
                 matched += 1
             elif kind == "transient":
                 transient_candidates.append((chk_idx, entry))
             else:
                 mismatched.append(entry)
 
+    for (_, serial), (seq, _) in pending.items():
+        mismatched.append({"seq": seq, "serial": serial, "reason": "选牌或用药后的局面未能逐帧核实"})
+
     # Accept a transient relic counter candidate if a later checked frame converged back to exact match,
     # OR if it was the final checked action of the combat AND end-of-combat relicEvidence digest matched.
     transient_relic = 0
     for chk_idx, entry in transient_candidates:
-        if any(results_seq[chk_idx + 1:]) or (chk_idx == len(results_seq) - 1 and end_relic_verified):
+        if _verified_counter_change("transient", next_match=any(results_seq[chk_idx + 1:]),
+                                    end_relic_verified=chk_idx == len(results_seq) - 1 and end_relic_verified):
             transient_relic += 1
         else:
             mismatched.append(entry)
@@ -286,9 +397,12 @@ def verify_baseline(
         baseline.get("stepFrames"),
         end_relic_verified=end_relic_verified,
         stale_begin_key=stale_begin_key,
+        required=_required_queue_frames(attempt),
     )
-    if require_l3_match and l3["checked"] > 0 and l3["mismatched"]:
+    if require_l3_match and l3["mismatched"]:
         first = l3["mismatched"][0]
+        if first.get("reason"):
+            return {"ok": False, "error": f"{first['reason']}（画面 {first['serial']}）", "l3": l3}
         return {
             "ok": False,
             "error": f"L3 model input mismatch at seq={first['seq']} serial={first['serial']}",
@@ -298,12 +412,14 @@ def verify_baseline(
     return {"ok": True, "error": None, "l3": l3}
 
 
-def build_turn_contexts(engine, step_frames: list[dict]) -> dict[int, dict]:
+def build_turn_contexts(engine, step_frames: list[dict], *, capture_steps=None, peek_steps=()) -> dict[int, dict]:
     """Replay baseline (frame, action) pairs into official Advisor trackers without running PyTorch.
 
     Follows official SpireAdvisor infer.py (make_trackers + observe/record + UXGuard observe_action).
     Returns {turn_number: {"history": PublicHistory|None, "cycle": CycleBan|None, "prev_action": int, "ux_steps": list}}
-    captured strictly before the first decision of each turn T.
+    captured strictly before the first decision of each turn T. With capture_steps,
+    snapshot only those zero-based decisions, keyed by step instead of turn.
+    Verified automatic peeks can be observed but cannot advance any tracker.
     """
     if not step_frames or engine is None:
         return {}
@@ -323,20 +439,22 @@ def build_turn_contexts(engine, step_frames: list[dict]) -> dict[int, dict]:
     seen_turns: set[int] = set()
     ux_steps: list[tuple] = []
 
-    for item in step_frames:
+    for offset, item in enumerate(step_frames):
         turn = int(item.get("turn") or 0)
         raw_b64 = item.get("frame")
         act = int(item.get("action", -1))
         if not raw_b64:
             continue
-        if turn > 0 and turn not in seen_turns:
+        if (offset in capture_steps if capture_steps is not None else turn > 0 and turn not in seen_turns):
             seen_turns.add(turn)
-            turn_contexts[turn] = {
+            turn_contexts[offset if capture_steps is not None else turn] = {
                 "history": history.fork() if history is not None else None,
                 "cycle": _snapshot_cycle(cycle) if cycle is not None else None,
                 "prev_action": prev_action,
                 "ux_steps": list(ux_steps),
             }
+        if offset in peek_steps:
+            continue
         frame = parse_frame(base64.b64decode(raw_b64))
         enc = tok.encode_batch([frame], sort=True)
         samples = enc.samples() if callable(getattr(enc, "samples", None)) else enc.samples
@@ -616,11 +734,16 @@ def verify_run_baselines(
                 "steps": len(attempt["actions"]),
             })
             continue
+        try:
+            attempt = prepare_queued_potions(attempt, frames)
+        except RuntimeError as exc:
+            results.append({"floor": floor, "ok": False, "error": str(exc), "steps": len(attempt["actions"])})
+            continue
         best_res = None
         best_ms = 0.0
         used_save = candidates[0]
         for save in candidates:
-            res, dt_ms = client.run_baseline(save, attempt["actions"])
+            res, dt_ms = client.run_baseline(save, attempt["actions"], capture_frames=True)
             best_res, best_ms, used_save = res, dt_ms, save
             if res.get("ok"):
                 break

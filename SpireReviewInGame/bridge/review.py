@@ -295,6 +295,8 @@ class SpireNetBackend:
         import torch
 
         self.engine_type = AdvisorEngine
+        import decision_results
+        self.live = decision_results.Results(OUTPUT)
         self.parse = parse_frame
         self.schema = schema
         self.mod = mod
@@ -308,13 +310,28 @@ class SpireNetBackend:
     def decode(self, data):
         return self.parse(data)
 
-    def evaluate(self, frame, payload, session, serial, previous, automatic, expected):
+    def prepare(self, expected):
         if self.engine is None:
             preferred = next((p for p in self.checkpoints if p.name.upper().startswith(expected + "-")), None)
             self.engine = self.engine_type(
                 preferred or self.checkpoints[0], device="cpu", vocab_dir=self.mod / "vocab",
                 models_dir=self.models, auto_switch_models=True,
             )
+        return self.engine
+
+    def recorded_result(self, folder, frame, tracker, serial, previous, automatic, expected):
+        import decision_results
+        engine = self.prepare(expected)
+        checkpoint = engine.model.ckpt_path
+        if not checkpoint.name.upper().startswith(expected + "-"):
+            return None
+        result = self.live.lookup(folder.name, serial, frame, automatic, checkpoint)
+        if result and decision_results.observe(engine, tracker, frame, previous, automatic, result, self.schema):
+            return result
+        return None
+
+    def evaluate(self, frame, payload, session, serial, previous, automatic, expected):
+        self.prepare(expected)
         result = self.engine.infer(
             req_id=serial, game=session, frame_bytes=payload, prev_action=previous, peek=automatic,
         )
@@ -378,6 +395,14 @@ VERBS = {
 
 
 def model_title(names, category, key):
+    # Segmented enemies can share a localized title, with position stored in
+    # the model ID. Keep the position when rendering a replayed target.
+    if category == "monster" and isinstance(key, str) and key not in names.get(category, {}):
+        base, _, part = key.rpartition("_")
+        suffix = {"FRONT": "前", "MIDDLE": "中", "BACK": "后"}.get(part)
+        title = names.get(category, {}).get(base)
+        if suffix and title:
+            return f"{title}·{suffix}"
     return names.get(category, {}).get(key) or asset_name(key)
 
 
@@ -836,17 +861,25 @@ def combat_context(frame, schema, vocab, names, seat):
                 block=int(seat[schema.SeatCol.BLOCK]) if seat is not None else None)
 
 
+def hand_stars(seat, schema):
+    """Spendable stars before this action. A hidden resource is distinct from zero."""
+    if seat is None or int(seat[schema.SeatCol.PRIVATE_VISIBLE]) != 1:
+        return None
+    stars = int(seat[schema.SeatCol.STARS])
+    return stars if stars >= 0 else None
+
+
 def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None,
-                ledger=None, ledger_vocab=None, route_picks=None):
+                ledger=None, ledger_vocab=None, route_picks=None, prepared=None):
     from choice_flow import resolve_choices
     from route_branches import landing_action, route_choices
 
     game_dir = backend.mod.parent.parent if getattr(backend, "mod", None) else None
     names = game_choice_titles(game_dir) if game_dir else {}
     tracker = tracker or folder.name
-    if entries:
+    if entries or prepared:
         schema = backend.schema
-        records = list(recorded_decisions(folder, entries, backend, logs, errors,
+        records = prepared or list(recorded_decisions(folder, entries, backend, logs, errors,
                                           ledger=ledger, vocab=ledger_vocab))
         previews = reward_previews([(serial, frame, chosen) for serial, _, _, frame, _, chosen in records], schema)
         flows = resolve_choices(records, schema,
@@ -881,8 +914,11 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     jobs.append((origin["id"], "estimates", work))
                 else:
                     origin["estimates"] = finish_scores(work)
+            live = None
             try:
-                result = backend.evaluate(frame, payload, tracker, serial, previous, automatic, expected)
+                if hasattr(backend, "recorded_result"):
+                    live = backend.recorded_result(folder, frame, tracker, serial, previous, automatic, expected)
+                result = live or backend.evaluate(frame, payload, tracker, serial, previous, automatic, expected)
             except Exception as exc:
                 result = {}
                 if len(errors) < 3:
@@ -947,6 +983,13 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                 except AttributeError:
                     pass
             mark = {}
+            if live:
+                mark["live_result"] = True
+            if game[schema.G.IN_COMBAT] and not automatic and not (0 <= chosen < frame.n_actions):
+                # Retain the original ranking only until missing actions are verified.
+                mark["_unmatched_result"] = result
+            elif game[schema.G.IN_COMBAT]:
+                mark["_chosen_index"] = chosen
             if not game[schema.G.IN_COMBAT]:
                 mark["ai_action"] = preferred_action(alternatives, frame.n_actions)
                 # Exclude transport/session headers, retain every observed game
@@ -958,6 +1001,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                 if identical_card:
                     mark["identical_card"] = True
                 context.update(combat_context(frame, schema, vocab, names, seat))
+                if expected == "REGENT":
+                    context["stars"] = hand_stars(seat, schema)
                 mark["encounter"] = "、".join(dict.fromkeys(
                     vocab_label(vocab, "monster", creature[schema.CreatureCol.MODEL_ID], names)
                     or "未识别的敌人"
@@ -1067,6 +1112,11 @@ def process_frames(sessions, backend, advisor, expected, progress, ledger=None, 
     return rows, errors
 
 
+def visible_steps(rows):
+    """Keep the exact observations for audit, use stable frames for transitions."""
+    return [r for r in rows if r.get("observation") != "relic_counter"]
+
+
 def review_path(rows):
     """Discard superseded actions only when a new session proves a rollback."""
     retained = []
@@ -1119,33 +1169,13 @@ def review_path(rows):
         for row in attempt:
             row["continuity"] = continuity
         retained.extend(attempt)
-    for row, following in zip(retained, retained[1:]):
-        if row["chosen"] and row["session"] == following["session"]:
+    visible = visible_steps(retained)
+    for row, following in zip(visible, visible[1:]):
+        if row["chosen"] and not row.get("incomplete_group") and row["session"] == following["session"]:
             row["action_after_hp"] = following["hp"]
             if row["model"] == following["model"]:
                 row["action_after_pwin"] = following["pwin"]
     return retained, restarted
-
-
-def drops(rows, combat_only=False):
-    result = []
-    for left, right in zip(rows, rows[1:]):
-        if left["continuity"] != right["continuity"] or left["model"] != right["model"]:
-            continue
-        if combat_only and (not left["combat"] or not left["chosen"] or left["session"] != right["session"]):
-            continue
-        if combat_only and (left["floor"] != right["floor"] or left["won"] != right["won"] and right["combat"]):
-            continue
-        if left["pwin"] is None or right["pwin"] is None:
-            continue
-        distance = left["pwin"] - right["pwin"]
-        if distance > 0:
-            result.append(dict(
-                id=left["id"], after=right["id"], floor=left["floor"], round=left["round"],
-                label=left.get("stage") or left.get("chosen") or "动作未匹配",
-                after_label=right.get("stage"), before=left["pwin"], value=right["pwin"], loss=distance,
-            ))
-    return sorted(result, key=lambda item: item["loss"], reverse=True)
 
 
 def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None, progress=print):
@@ -1168,6 +1198,9 @@ def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None,
                 pass
             rows, warnings = process_frames(sessions, backend, advisor, name, progress,
                                             ledger=ledger, ledger_vocab=ledger_vocab)
+            import combat_steps
+            rows = combat_steps.complete(run, rows, warnings, mod, advisor, sessions, name, progress,
+                                         backend=backend)
         except Exception as exc:
             warnings.append(f"录制存在，无法启动分析后端（{type(exc).__name__}: {exc}）。")
     else:
@@ -1216,7 +1249,7 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
         names = encounters.get(row["floor"], [])
         if row["combat"] and len(names) == 1:
             row["encounter"] = names[0]
-    points, battles = review_timeline(rows, history)
+    points, battles = review_timeline(visible_steps(rows), history)
     if not points:
         import combat_actions as _ca
         by_floor = _ca.load(OUTPUT / "combat-actions.jsonl", run)
@@ -1266,7 +1299,8 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
         if row.get("review_kind") != "choice":
             row.pop("comparison", None)
             row.pop("conservative_loss", None)
-        for internal in ("deck_state", "relic_state", "potion_state", "used_potion", "actual_win", "estimates", "ai_action"):
+        for internal in ("deck_state", "relic_state", "potion_state", "used_potion", "actual_win", "estimates",
+                         "ai_action", "_unmatched_result", "_chosen_index"):
             row.pop(internal, None)
     if restarted:
         floors = "、".join(map(str, dict.fromkeys(restarted)))
@@ -1282,11 +1316,12 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
     return dict(
         title=f"{CHARACTERS.get(name, asset_name(player.get('character')) or '对局')} · A{run.get('ascension', '—')}",
         result="弃局" if run.get("was_abandoned") else "通关" if run.get("win") else "未通关",
-        date=stamp, version=run.get("build_id") or "", points=points,
+        date=stamp, version=run.get("build_id") or "", character=name, points=points,
         history=history, decisions=rows, battles=battles, warnings=warnings, rewards=reward_log,
+        live_results=sum(bool(row.get("live_result")) for row in rows),
+        reconstructed_steps=sum(bool(row.get("reconstructed")) for row in rows),
         model=sorted({row["model"] for row in rows if row["model"]}),
         sessions=[folder.name for folder in sessions],
-        run_drops=drops(points), combat_drops=drops(rows, combat_only=True),
     )
 
 

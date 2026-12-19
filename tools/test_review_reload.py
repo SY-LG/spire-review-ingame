@@ -1,10 +1,12 @@
 """A reload replaces only the branch proven superseded by recorded state."""
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/bridge"))
 import review
+import saved_reports
 
 
 def row(session, serial, state, *, kind="EVENT", floor=4, step=None, chosen="choose", combat=False, round=0):
@@ -15,6 +17,21 @@ def row(session, serial, state, *, kind="EVENT", floor=4, step=None, chosen="cho
 
 
 class ReloadTests(unittest.TestCase):
+    def test_report_round_trip_preserves_hand_values_and_only_current_sections(self):
+        start = row("x", 1, "before", floor=1, combat=True, round=1)
+        end = dict(row("x", 2, "after", floor=1, combat=True, round=1), pwin=.5)
+        result = review.assemble_report({}, Path("test.run"), [], [], [start, end], [])
+        self.assertEqual(set(result), {"title", "result", "date", "version", "character", "points",
+                                      "history", "decisions", "battles", "warnings", "rewards",
+                                      "live_results", "reconstructed_steps", "model", "sessions"})
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            saved_reports.save(path, result)
+            data = saved_reports.load(path)
+        self.assertTrue(data["from_cache"])
+        self.assertEqual(data["decisions"][0]["action_after_pwin"], .5)
+        self.assertEqual(data["decisions"][0]["pwin"], .8)
+
     def test_choice_failures_precede_other_warnings_and_exclude_room_anchors(self):
         first = row("a", 1, "entered", floor=25)
         first.update(choice_status="completed", decision_verb="CHOOSE_OPTION", choice_result="a:2",

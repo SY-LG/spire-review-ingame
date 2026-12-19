@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 import combat_actions
+import combat_observations
+import practice_routes
 import review
 import room_replay
 
@@ -102,30 +104,14 @@ def _run_character(run: dict) -> str:
 
 
 def _extract_event_choice_keys(run: dict, floor: int) -> list[str]:
-    history = run.get("map_point_history") or []
-    cur = 0
-    for act_entries in history:
-        if not isinstance(act_entries, list):
-            continue
-        for entry in act_entries:
-            cur += 1
-            if cur != floor or not isinstance(entry, dict):
-                continue
-            stats = entry.get("player_stats") or []
-            if not stats or not isinstance(stats[0], dict):
-                return []
-            choices = stats[0].get("event_choices") or []
-            keys: list[str] = []
-            for ch in choices:
-                if not isinstance(ch, dict):
-                    continue
-                title = ch.get("title")
-                if isinstance(title, dict) and title.get("key"):
-                    keys.append(str(title["key"]))
-                elif isinstance(title, str) and title:
-                    keys.append(title)
-            return keys
-    return []
+    choices = practice_routes.floor_stats(run, floor).get("event_choices") or []
+    keys = []
+    for choice in choices:
+        title = choice.get("title")
+        key = title.get("key") if isinstance(title, dict) else title
+        if key:
+            keys.append(str(key))
+    return keys
 
 
 def _kind_name(schema, raw_kind: int) -> str:
@@ -340,131 +326,45 @@ def _extract_frame_combat_summary(frame_file: Path | None, backend=None) -> dict
     }
 
 
-def _extract_reward_prefix_steps(
-    reward_log_path: Path | None,
+def _reward_step(item, floor):
+    cards = item.get("cards") or []
+    if item.get("rerolled"):
+        raise ValueError(f"第 {floor} 层前序卡牌奖励包含重随操作，无法核实重随后的奖励。")
+    if len(cards) > 1:
+        raise ValueError(f"第 {floor} 层前序卡牌奖励包含多选（{len(cards)} 张），无法快进。")
+    if item.get("type") not in _REWARD_TYPE_MAP:
+        raise ValueError(f"第 {floor} 层奖励类型无法核实。")
+    return dict(kind="RewardClaim", label=_REWARD_TYPE_MAP[item["type"]], index=-1,
+                rewardId=item.get("id") or "", amount=int(item.get("amount") or 0), rerolled=False,
+                cards=cards, subLabel=cards[0]["id"] if cards else "",
+                subUpgrade=int(cards[0]["upgrade"]) if cards else 0,
+                alternative=item.get("alternative") or "", skip=bool(item.get("skipped")))
+
+
+def _prior_claims(ledger, floor, session, serial):
+    return [item for item in ledger.claims if item.get("floor") == floor and item.get("session") == session
+            and 0 < item["open_frame"] < serial and (item.get("card_frame") or 0) < serial]
+
+
+def _extract_reward_prefix_steps(ledger, floor, session, serial, category):
+    steps = [_reward_step(item, floor) for item in _prior_claims(ledger, floor, session, serial)]
+    if category in ("card", "card_reward"):
+        steps.append(dict(kind="OpenCardReward", label="CardReward", index=-1))
+    return steps
+
+
+def _room_prefix_steps(
     run: dict,
     floor: int,
     target_session: str,
     target_serial: int,
-    review_category: str,
-) -> tuple[list[dict], str]:
-    """Build ordered RewardClaim steps prior to target_serial on the same floor."""
-    steps: list[dict] = []
-    if reward_log_path is not None and reward_log_path.is_file() and target_serial > 0:
-        seed = str(run.get("seed") or "")
-        start = run.get("start_time")
-        matched: list[dict] = []
-        with reward_log_path.open("r", encoding="utf-8-sig") as stream:
-            for raw in stream:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict) or rec.get("type") == "frame":
-                    continue
-                rec_seed = rec.get("seed") if "seed" in rec else rec.get("Seed")
-                if seed and rec_seed != seed:
-                    continue
-                rec_start = rec.get("start") if "start" in rec else rec.get("Started")
-                if start is not None and rec_start not in (None, 0, start):
-                    continue
-                rec_floor = rec.get("floor") if "floor" in rec else rec.get("Floor")
-                if int(rec_floor if rec_floor is not None else -1) != floor:
-                    continue
-                rec_session = rec.get("session") if "session" in rec else rec.get("Session")
-                if target_session and rec_session and rec_session != target_session:
-                    continue
-                open_frame = int(
-                    rec.get("open_frame") or rec.get("openFrame") or rec.get("OpenFrame") or 0
-                )
-                card_frame = int(
-                    rec.get("card_frame") or rec.get("cardFrame") or rec.get("CardFrame") or 0
-                )
-                done_frame = max(open_frame, card_frame)
-                if open_frame <= 0 or done_frame >= target_serial:
-                    continue
-                matched.append(rec)
-        matched.sort(
-            key=lambda r: (
-                int(r.get("seq") or r.get("sequence") or r.get("Sequence") or 0),
-                int(r.get("time") or r.get("Time") or 0),
-            )
-        )
-        for rec in matched:
-            raw_type = str(rec.get("type") or rec.get("Type") or "")
-            if not raw_type:
-                continue
-            rtype = _REWARD_TYPE_MAP.get(raw_type.lower(), raw_type)
-            rerolled = bool(rec.get("rerolled") or rec.get("Rerolled") or False)
-            raw_cards = rec.get("cards") or rec.get("Cards") or []
-            cards_out: list[dict] = []
-            if isinstance(raw_cards, list):
-                for c in raw_cards:
-                    if isinstance(c, dict):
-                        cards_out.append({
-                            "id": str(c.get("id") or c.get("Id") or ""),
-                            "upgrade": int(
-                                c.get("upgrade")
-                                if "upgrade" in c
-                                else (c.get("upgradeLevel") or c.get("UpgradeLevel") or 0)
-                            ),
-                        })
-            if rerolled:
-                return [], f"第 {floor} 层前序卡牌奖励包含重随操作，当前版本暂不支持自动快进重随后的奖励。"
-            if len(cards_out) > 1:
-                return [], f"第 {floor} 层前序卡牌奖励包含多选（{len(cards_out)} 张），当前版本暂不支持自动快进多选卡牌奖励。"
-            sub_label = cards_out[0]["id"] if cards_out else ""
-            sub_upg = cards_out[0]["upgrade"] if cards_out else 0
-            steps.append({
-                "kind": "RewardClaim",
-                "label": rtype,
-                "index": -1,
-                "rewardId": str(rec.get("id") or rec.get("Id") or ""),
-                "amount": int(rec.get("amount") or rec.get("Amount") or 0),
-                "rerolled": rerolled,
-                "cards": cards_out,
-                "subLabel": sub_label,
-                "subUpgrade": sub_upg,
-                "alternative": str(rec.get("alternative") or rec.get("Alternative") or ""),
-                "skip": bool(rec.get("skipped") or rec.get("Skipped") or False),
-            })
-
-    if review_category in ("card", "card_reward"):
-        steps.append({
-            "kind": "OpenCardReward",
-            "label": "CardReward",
-            "index": -1,
-            "rewardId": "",
-            "amount": 0,
-            "rerolled": False,
-            "cards": [],
-            "subLabel": "",
-            "subUpgrade": 0,
-            "alternative": "",
-            "skip": False,
-        })
-    return steps, ""
-
-
-def _extract_shop_and_event_prefix_steps(
-    run_path: Path,
-    run: dict,
-    floor: int,
-    target_session: str,
-    target_serial: int,
-    review_category: str,
     *,
     frames_root: Path,
+    ledger,
     backend=None,
+    after_combat=False,
 ) -> tuple[list[dict], str]:
-    """Extract mid-room Shop or Event prefix steps prior to (target_session, target_serial).
-
-    Returns (steps, error_message). Explicitly refuses unsupported mid-room targets (such as
-    out-of-combat CARD_SELECT / REST mid-choice) instead of silently returning an empty prefix.
-    """
+    """Replay completed choices up to the recorded screen, never the target itself."""
     if not target_session or target_serial <= 0:
         return [], ""
     folder = frames_root / target_session
@@ -479,16 +379,23 @@ def _extract_shop_and_event_prefix_steps(
         return [], "无法加载 SpireAdvisor 词表，无法解析房间中途前序动作。"
     vocab = be.vocab()
     schema = be.schema
-    logs = review.picked_actions(review.ADVISOR, [folder])
+    logs = review.picked_actions(frames_root.parent, [folder])
 
-    floor_trace: list[tuple[int, object, int]] = []
+    # The target frame itself can prove that the last submenu was cancelled.
+    # Include it when resolving choices, but never replay its action.
+    records = []
     target_frame = None
-    for ser, _, _, frame, _, action in review.recorded_decisions(folder, entries, be, logs, vocab=vocab):
+    for record in review.recorded_decisions(folder, entries, be, logs, ledger=ledger, vocab=vocab):
+        ser, _, _, frame, _, _ = record
+        if ser > target_serial:
+            break
         if int(frame.gvals[schema.G.TOTAL_FLOOR]) != floor:
             continue
-        if ser < target_serial:
-            floor_trace.append((ser, frame, action))
-        elif ser == target_serial:
+        if after_combat and frame.gvals[schema.G.IN_COMBAT]:
+            records.clear()
+            continue
+        records.append(record)
+        if ser == target_serial:
             target_frame = frame
             break
 
@@ -504,82 +411,268 @@ def _extract_shop_and_event_prefix_steps(
     ):
         return [], "当前版本暂不支持直接快进到局外选牌或子确认界面，请选择该层起点节点重打。"
 
-    if not floor_trace:
+    for_map = target_frame.kind == schema.Kind.MAP
+    if for_map and (len(records) == 1 or any(
+        r[3].episode_id != target_frame.episode_id or r[3].gvals[schema.G.IN_COMBAT]
+        or r[3].gvals[schema.G.ACT_INDEX] != target_frame.gvals[schema.G.ACT_INDEX]
+        or r[0] != records[0][0] + i for i, r in enumerate(records)
+    )):
+        return [], f"第 {floor} 层缺少同一房间通往选路点的完整记录。"
+    if len(records) == 1:
         return [], ""
 
-    from shop_branches import ITEM_COLUMNS, removal_purchase, shop_source
+    from choice_flow import resolve_choices
+    from shop_branches import ITEM_COLUMNS, _removed_card, removal_purchase, shop_source
+
+    previews = review.reward_previews([(ser, frame, action) for ser, _, _, frame, _, action in records], schema)
+    flows = resolve_choices(records, schema,
+                            lambda before, picked, after: review.branch_waits(before, picked, after, be, vocab),
+                            previews)
+    frames = {ser: frame for ser, _, _, frame, _, _ in records}
 
     steps: list[dict] = []
-    event_keys = _extract_event_choice_keys(run, floor)
+    event_keys = [] if after_combat else _extract_event_choice_keys(run, floor)
     event_idx = 0
 
-    i = 0
-    while i < len(floor_trace):
-        _, frame, action = floor_trace[i]
-        if action < 0 or action >= frame.n_actions:
-            i += 1
+    stats = practice_routes.floor_stats(run, floor)
+    claims = {}
+    if for_map:
+        for item in _prior_claims(ledger, floor, target_session, target_serial):
+            if after_combat and item["open_frame"] < records[0][0]:
+                continue
+            if item.get("act") != int(target_frame.gvals[schema.G.ACT_INDEX]):
+                return [], f"第 {floor} 层奖励所在章节与地图不一致。"
+            claims.setdefault(item["open_frame"], []).append(item)
+    chest_done = False
+    for ser, _, automatic, frame, _, action in records[:-1]:
+        if for_map and frame.kind == schema.Kind.TREASURE and not chest_done:
+            steps.append(practice_routes.treasure_step(records[:-1], stats, schema, vocab))
+            chest_done = True
+        if ser in claims:
+            if frame.kind != schema.Kind.REWARD:
+                raise ValueError("奖励操作与实录画面不一致。")
+            steps.extend(_reward_step(item, floor) for item in claims.pop(ser))
             continue
+        if automatic or action < 0 or action >= frame.n_actions:
+            continue
+        flow = flows.get(ser)
+        if flow and flow.status == "cancelled":
+            if not getattr(frame, "relic_digest", None):
+                return [], f"第 {floor} 层缺少遗物状态记录，无法核实第 {ser} 帧的操作是否已取消。"
+            continue
+        if flow and flow.status != "completed":
+            return [], f"第 {floor} 层第 {ser} 帧的选择缺少完成或取消记录，无法快进到目标节点。"
         act_row = frame.table(schema.Table.ACTIONS)[action]
         verb = int(act_row[schema.ActionCol.VERB])
         src_row = int(act_row[schema.ActionCol.SRC_ROW])
 
-        if frame.kind == schema.Kind.SHOP:
-            if verb == int(schema.Verb.DISCARD_POTION):
-                potions = frame.table(schema.Table.POTIONS)
-                slot = int(potions[src_row][schema.PotionCol.SLOT]) if 0 <= src_row < len(potions) else src_row
-                steps.append({"kind": "DiscardPotion", "label": "", "index": slot})
-            elif verb == int(schema.Verb.CHOOSE_OPTION):
+        if verb == int(schema.Verb.DISCARD_POTION):
+            potions = frame.table(schema.Table.POTIONS)
+            if (act_row[schema.ActionCol.SRC_TABLE] != schema.Table.POTIONS or not 0 <= src_row < len(potions)
+                    or potions[src_row][schema.PotionCol.ZONE] != schema.ItemZone.OWNED):
+                return [], f"第 {floor} 层无法核实丢弃的药水。"
+            slot = int(potions[src_row][schema.PotionCol.SLOT])
+            name = vocab.name("potion", int(potions[src_row][schema.PotionCol.POTION_ID]))
+            if slot < 0 or not name:
+                return [], f"第 {floor} 层无法确认药水槽位与种类。"
+            steps.append({"kind": "DiscardPotion", "label": name, "index": slot})
+        elif after_combat:
+            continue
+        elif frame.kind == schema.Kind.SHOP:
+            if verb == int(schema.Verb.CHOOSE_OPTION):
                 if removal_purchase(frame, action, vocab):
-                    rem_card, rem_upg = "", 0
-                    if i + 1 < len(floor_trace) and floor_trace[i + 1][1].kind == schema.Kind.CARD_SELECT:
-                        _, cs_frame, cs_act = floor_trace[i + 1]
-                        rem_card, rem_upg = _resolve_selected_card(cs_frame, cs_act, schema, vocab)
-                        i += 1
+                    # The first card clicked may have been cancelled before confirmation.
+                    removed = _removed_card(frame, frames[flow.end]) if flow else None
+                    if removed is None:
+                        return [], f"第 {floor} 层无法核实商店实际移除的卡牌，无法快进到目标节点。"
+                    card, _ = removed
+                    rem_card = vocab.name("card", int(card[schema.CardCol.CARD_ID]))
+                    if not rem_card:
+                        return [], f"第 {floor} 层无法识别商店移除的卡牌，无法快进到目标节点。"
                     steps.append({
                         "kind": "ShopRemoval",
                         "label": "MerchantCardRemovalEntry",
                         "index": src_row,
                         "subLabel": rem_card,
-                        "subUpgrade": rem_upg,
+                        "subUpgrade": int(card[schema.CardCol.UPGRADE_LEVEL]),
                     })
                 else:
                     src = shop_source(frame, action)
-                    if src is not None:
-                        _, option = src
-                        ref_table = int(option[schema.OptionCol.REF_TABLE])
-                        ref_row = int(option[schema.OptionCol.REF_ROW])
-                        if ref_table in ITEM_COLUMNS:
-                            _, _, _, id_col, category = ITEM_COLUMNS[ref_table]
-                            tbl = frame.table(ref_table)
-                            if 0 <= ref_row < len(tbl):
-                                item_name = vocab.name(category, int(tbl[ref_row][id_col])) or ""
-                                if item_name:
-                                    steps.append({"kind": "ShopBuy", "label": item_name, "index": ref_row})
+                    if src is None:
+                        return [], f"第 {floor} 层无法核实商店购买记录。"
+                    _, option = src
+                    ref_table = int(option[schema.OptionCol.REF_TABLE])
+                    ref_row = int(option[schema.OptionCol.REF_ROW])
+                    if ref_table not in ITEM_COLUMNS or not 0 <= ref_row < len(frame.table(ref_table)):
+                        return [], f"第 {floor} 层无法核实商店购买的物品。"
+                    _, _, _, id_col, category = ITEM_COLUMNS[ref_table]
+                    item_name = vocab.name(category, int(frame.table(ref_table)[ref_row][id_col]))
+                    if not item_name:
+                        return [], f"第 {floor} 层无法识别商店购买的物品。"
+                    steps.append({"kind": "ShopBuy", "label": item_name, "index": ref_row})
         elif frame.kind == schema.Kind.EVENT and verb == int(schema.Verb.CHOOSE_OPTION):
             key = event_keys[event_idx] if event_idx < len(event_keys) else ""
             event_idx += 1
-            steps.append({"kind": "EventChoose", "label": key, "index": src_row})
-        elif frame.kind in (schema.Kind.REST, schema.Kind.TREASURE) and verb in (
+            pick = practice_routes.confirmed_cards(records, ser, flow.end, schema, vocab) if for_map else {}
+            steps.append({"kind": "EventChoose", "label": key, "index": src_row, **pick})
+        elif frame.kind == schema.Kind.REST and verb == int(schema.Verb.CHOOSE_OPTION) and for_map:
+            if src_row < 0 or act_row[schema.ActionCol.SRC_TABLE] != schema.Table.OPTIONS:
+                return [], f"第 {floor} 层火堆选项来源不明确。"
+            pick = practice_routes.confirmed_cards(records, ser, flow.end, schema, vocab)
+            steps.append(practice_routes.rest_step(frame, src_row, frames[flow.end], pick, schema, vocab))
+        elif not for_map and frame.kind in (schema.Kind.REST, schema.Kind.TREASURE) and verb in (
             int(schema.Verb.CHOOSE_OPTION),
             int(schema.Verb.OPEN_CHEST),
         ):
             return [], f"第 {floor} 层存在尚未支持快进的局外前序操作（{_kind_name(schema, frame.kind)}），请从该层起点节点重打。"
-        i += 1
+    if for_map:
+        if claims or event_idx != len(event_keys) or any(
+                step["kind"] == "EventChoose" and not step["label"] for step in steps):
+            return [], f"第 {floor} 层事件或奖励记录不完整，无法恢复到选路前。"
+        if [step["label"] for step in steps if step["kind"] == "RestOption"] != stats.get("rest_site_choices", []):
+            return [], f"第 {floor} 层火堆操作与实际结算不一致。"
     return steps, ""
 
 
-def _resolve_selected_card(frame, action: int, schema, vocab) -> tuple[str, int]:
-    if action < 0 or action >= frame.n_actions:
-        return "", 0
-    act_row = frame.table(schema.Table.ACTIONS)[action]
-    src_row = int(act_row[schema.ActionCol.SRC_ROW])
-    cards = frame.table(schema.Table.CARDS)
-    if 0 <= src_row < len(cards):
-        row = cards[src_row]
-        cid = vocab.name("card", int(row[schema.CardCol.CARD_ID])) or ""
-        upg = int(row[schema.CardCol.UPGRADE_LEVEL]) if hasattr(schema.CardCol, "UPGRADE_LEVEL") else 0
-        return cid, upg
-    return "", 0
+def _deselected_one(before, after, schema) -> bool:
+    # Advisor may log an uncheck as chosen=-1. Require the same card rows
+    # with exactly one selection removed, never assume -1 means cancellation.
+    c = schema.CardCol
+    columns = (c.SEAT, c.ZONE, c.POS, c.CARD_ID, c.UPGRADE_LEVEL)
+    left, right = (f.table(schema.Table.CARDS) for f in (before, after))
+    if len(left) != len(right):
+        return False
+    removed = 0
+    for a, b in zip(left, right):
+        if any(a[k] != b[k] for k in columns):
+            return False
+        delta = int(a[c.SEL_COUNT]) - int(b[c.SEL_COUNT])
+        if delta not in (0, 1):
+            return False
+        removed += delta
+    return removed == 1
+
+
+def _same_auto_confirm(before, after, schema) -> bool:
+    """An automatic single-pick confirmation can be rescanned after changing the marked card."""
+    g = schema.G
+    if (before.step_id != after.step_id or before.gvals[g.SEL_COUNT] != 1
+            or before.gvals[g.SEL_MAX] != 1 or tuple(before.gvals) != tuple(after.gvals)):
+        return False
+    for frame in (before, after):
+        if (frame.n_actions != 1 or frame.table(schema.Table.ACTIONS)[0][schema.ActionCol.VERB]
+                != schema.Verb.CONFIRM_SELECTION):
+            return False
+    for table in schema.Table:
+        left, right = before.table(table), after.table(table)
+        if left.shape != right.shape:
+            return False
+        if table != schema.Table.CARDS:
+            if (left != right).any():
+                return False
+            continue
+        rows, cols = (left != right).nonzero()
+        c = schema.CardCol
+        if len(rows) and (len(rows) != 2 or any(col != c.SEL_COUNT for col in cols)
+                          or any(left[k, c.ZONE] != schema.Zone.CHOICE for k in rows)
+                          or sorted(int(left[k, c.SEL_COUNT]) - int(right[k, c.SEL_COUNT]) for k in rows) != [-1, 1]):
+            return False
+    return True
+
+
+def _selection_opening(folder: Path, serial: int, floor: int, turn: int, backend) -> tuple[int, Path, str]:
+    """The game hands off an empty picker. The action ledger records its final click.
+
+    Walk back only through proven consecutive picks in the same prompt. A missing
+    click, rescan or different prompt must not leak selections into Advisor history.
+    """
+    if backend is None:
+        raise ValueError("无法读取选牌录制")
+    entries = {}
+    for path, n, _, auto in review.frame_files(folder):
+        entries[n] = (path, auto) if n not in entries else None
+    s = backend.schema
+    g = s.G
+    keys = (g.KIND_SUB, g.PROMPT_KEY, g.PROMPT_SOURCE_CAT, g.PROMPT_SOURCE_ID, g.SEL_MIN, g.SEL_MAX)
+    following = None
+    logs = None
+    following_auto = False
+    while entries.get(serial):
+        path, automatic = entries[serial]
+        raw = path.read_bytes()
+        frame = backend.decode(raw)
+        vals = frame.gvals
+        if (frame.kind != s.Kind.CARD_SELECT or not vals[g.IN_COMBAT]
+                or vals[g.TOTAL_FLOOR] != floor or vals[g.COMBAT_ROUND] != turn):
+            break
+        count = int(vals[g.SEL_COUNT])
+        if following is not None:
+            if frame.episode_id != following.episode_id or any(vals[k] != following.gvals[k] for k in keys):
+                break
+            if automatic and following_auto and _same_auto_confirm(frame, following, s):
+                following = frame
+                serial -= 1
+                continue
+            if automatic or frame.step_id + 1 != following.step_id:
+                break
+            if logs is None:
+                logs = review.picked_actions(folder.parent.parent, [folder])
+            records = logs.get((folder.name, int(frame.step_id), "CARDSELECT"), ())
+            action = records[0].get("chosen") if len(records) == 1 else None
+            change = int(following.gvals[g.SEL_COUNT]) - count
+            if change == -1 and action == -1:
+                if not _deselected_one(frame, following, s):
+                    break
+            elif (change != 1 or type(action) is not int or not 0 <= action < frame.n_actions
+                  or frame.table(s.Table.ACTIONS)[action][s.ActionCol.VERB] != s.Verb.SELECT_CARD):
+                break
+        if count == 0:
+            if automatic or len(raw) <= s.GLOBAL_OFFSET:
+                break
+            # Undoing the only pick can restore the exact original scan and
+            # step id. Verify both clicks before treating them as one prompt.
+            while entries.get(serial - 2) and entries.get(serial - 1):
+                earlier, auto = entries[serial - 2]
+                middle, _ = entries[serial - 1]
+                if auto:
+                    break
+                earlier_raw = earlier.read_bytes()
+                if earlier_raw[s.GLOBAL_OFFSET:] != raw[s.GLOBAL_OFFSET:]:
+                    break
+                first, marked = backend.decode(earlier_raw), backend.decode(middle.read_bytes())
+                if (first.step_id != frame.step_id or marked.step_id != frame.step_id + 1
+                        or not first.episode_id == marked.episode_id == frame.episode_id):
+                    break
+                changed = combat_observations._toggle(first, marked, s)
+                if not changed or changed[1] != 1:
+                    break
+                serial, path = serial - 2, earlier
+            return serial, path, hashlib.sha256(raw[s.GLOBAL_OFFSET:]).hexdigest()
+        if count < 0 or count > vals[g.SEL_MAX]:
+            break
+        following, following_auto = frame, automatic
+        serial -= 1
+    raise ValueError("无法核实本次选牌的初始画面")
+
+
+def _selection_commit(actions, session, serial, folder, floor, turn):
+    """Map an intermediate click only if the entire selection contains that scan."""
+    for i, action in enumerate(actions):
+        if action.get("session") != session or (action.get("serial") or 0) < serial:
+            continue
+        end = action["serial"]
+        if end == serial or action.get("verb") != "choice_result" or action.get("round") != turn:
+            break
+        try:
+            opening = _selection_opening(folder, end, floor, turn, _load_recording_backend())
+        except (OSError, ValueError, IndexError, KeyError, TypeError):
+            break
+        start = opening[0]
+        if start <= serial and not any(a.get("session") == session and (a.get("serial") or 0) >= start
+                                       for a in actions[:i]):
+            return end, opening
+        break
+    return serial, None
 
 
 def _resolve_combat_seq_from_advisor(
@@ -587,7 +680,7 @@ def _resolve_combat_seq_from_advisor(
     advisor_session: str,
     advisor_serial: int,
 ) -> tuple[list[dict], int, str, dict]:
-    """Strictly map an Advisor (session, serial) frame to a unique committed action boundary.
+    """A recorded frame denotes the first input. Reconstructed rows have their own seq.
 
     No fuzzy serial >= fallback: if no committed action carries the exact (session, serial),
     explicitly fail and instruct the player to use turn-start launch instead.
@@ -630,6 +723,14 @@ def _slice_combat_actions(
                 break
         if target_rec is None:
             raise ValueError(f"未在战斗动作日志中找到目标序号 seq={target_seq}。")
+        if (len(prefix) != target_seq - 1 or any(a.get("seq") != i for i, a in enumerate(prefix, 1))
+                or sum(a.get("seq") == target_seq for a in actions) != 1):
+            raise ValueError("战斗动作序号缺失或重复，无法定位此手。")
+        if (advisor_session or advisor_serial) and (
+            target_rec.get("session") != advisor_session or target_rec.get("serial") != advisor_serial
+            or target_rec.get("round") != target_turn
+        ):
+            raise ValueError("该手操作与当前战斗的录制画面或回合不一致，无法精确重打。")
         verb = str(target_rec.get("verb") or "")
         boundary = "PendingChoice" if verb == "choice_result" else "BeforeAction"
         return prefix, target_seq, boundary, target_rec
@@ -714,25 +815,15 @@ def build_practice_spec(
     eff_serial = advisor_serial if advisor_serial > 0 else src_serial
 
     if kind == "room":
-        candidates = find_room_checkpoints(ckpt_dir, floor, want_finished=post_room)
-        if not candidates:
-            stage = "房间完成后（战后奖励/地图）" if post_room else "进房起点"
-            return {
-                "schema": SPEC_SCHEMA,
-                "ok": False,
-                "error": f"第 {floor} 层缺少{stage}存档，无法从此节点回档重打。",
-            }
-        save_path = candidates[0]
-        act_idx, _, _ = _save_meta(save_path)
-        melted_refs = [(eff_session, eff_serial)] if eff_session and eff_serial > 0 else []
-        disabled_melted, melted_err = _extract_disabled_melted(
-            save_path, floor=floor, require_combat=False, frames_root=eff_frames_root, candidate_refs=melted_refs
-        )
-        if melted_err:
-            return {"schema": SPEC_SCHEMA, "ok": False, "error": melted_err}
-
-        room_prefix: list[dict] = []
+        room_backend = None
         room_frame_file: Path | None = None
+        map_state = None
+        act = -1
+        ledger = None
+        route = review_category == "route"
+        if route and (not eff_session or eff_serial <= 0):
+            return {"schema": SPEC_SCHEMA, "ok": False, "error": "选路节点缺少实录地图，无法从此处重打。"}
+        rlog = reward_log_path if reward_log_path is not None else (review.OUTPUT / "reward-actions.jsonl")
         if eff_session and eff_serial > 0:
             folder = eff_frames_root / eff_session
             if not folder.is_dir():
@@ -749,17 +840,82 @@ def build_practice_spec(
                     "error": f"未在会话 {eff_session} 中找到目标实录帧（serial={eff_serial}），无法定位第 {floor} 层节点。",
                 }
 
-        if post_room:
-            rlog = reward_log_path if reward_log_path is not None else (review.OUTPUT / "reward-actions.jsonl")
-            room_prefix, rw_err = _extract_reward_prefix_steps(rlog, run, floor, eff_session, eff_serial, review_category)
-            if rw_err:
-                return {"schema": SPEC_SCHEMA, "ok": False, "error": rw_err}
-        elif eff_session and eff_serial > 0:
-            room_prefix, prefix_err = _extract_shop_and_event_prefix_steps(
-                run_path, run, floor, eff_session, eff_serial, review_category, frames_root=eff_frames_root
-            )
-            if prefix_err:
-                return {"schema": SPEC_SCHEMA, "ok": False, "error": prefix_err}
+            # Route rows and curve anchors must resolve the very same map.
+            if not post_room or route:
+                room_backend = _load_recording_backend()
+                if room_backend is None:
+                    return {"schema": SPEC_SCHEMA, "ok": False, "error": "无法加载 SpireAdvisor 词表，无法核实房间起点。"}
+                try:
+                    target = room_backend.decode(room_frame_file.read_bytes())
+                except (OSError, ValueError):
+                    return {"schema": SPEC_SCHEMA, "ok": False, "error": f"第 {floor} 层目标实录帧无法读取，无法核实房间起点。"}
+                schema = room_backend.schema
+                if route and target.kind != schema.Kind.MAP:
+                    return {"schema": SPEC_SCHEMA, "ok": False, "error": "选路节点对应的实录画面不是地图。"}
+                if target.kind == schema.Kind.MAP:
+                    if int(target.gvals[schema.G.TOTAL_FLOOR]) != floor or target.gvals[schema.G.IN_COMBAT]:
+                        return {"schema": SPEC_SCHEMA, "ok": False, "error": f"目标地图不属于第 {floor} 层的非战斗状态，无法回档重打。"}
+                    act = int(target.gvals[schema.G.ACT_INDEX])
+                    ledger = review.reward_actions.load(rlog, run)
+                    recorded = ledger.frames.get((eff_session, eff_serial))
+                    if act < 0 or not recorded or recorded.get("sha") != _file_sha256(room_frame_file).upper():
+                        return {"schema": SPEC_SCHEMA, "ok": False, "error": f"第 {floor} 层地图与本局录制不一致。"}
+                    try:
+                        map_state = practice_routes.expected_map(target, schema, room_backend.vocab())
+                    except (IndexError, ValueError, KeyError, TypeError) as exc:
+                        return {"schema": SPEC_SCHEMA, "ok": False, "error": f"第 {floor} 层地图无法核实。{exc}"}
+                    open_shop = False
+                    # A won fight must never fall back to room entry. Ancient events
+                    # can also have a finished save, with their rewards already applied.
+                    post_room = int(target.gvals[schema.G.LAST_WON_TOTAL_FLOOR]) == floor
+
+        candidates = find_room_checkpoints(ckpt_dir, floor, want_finished=post_room or map_state is not None, act=act)
+        if map_state is not None and not post_room:
+            if candidates:
+                post_room = True
+            else:
+                candidates = find_room_checkpoints(ckpt_dir, floor, want_finished=False, act=act)
+        if not candidates:
+            stage = "房间完成后（战后奖励/地图）" if post_room else "进房起点"
+            return {
+                "schema": SPEC_SCHEMA,
+                "ok": False,
+                "error": f"第 {floor} 层缺少{stage}存档，无法从此节点回档重打。",
+            }
+        save_path = candidates[0]
+        act_idx, _, _ = _save_meta(save_path)
+        finished_event = False
+        if map_state is not None:
+            checkpoint = json.loads(save_path.read_text(encoding="utf-8-sig"))
+            coords = checkpoint.get("visited_map_coords") or []
+            if not coords or (coords[-1].get("col"), coords[-1].get("row")) != (map_state["mapX"], map_state["mapY"]):
+                return {"schema": SPEC_SCHEMA, "ok": False, "error": f"第 {floor} 层存档与实录地图位置不一致。"}
+            # Event checkpoints are taken after applying the rewards. Combat
+            # checkpoints are taken before the rewards screen.
+            finished_event = (checkpoint.get("pre_finished_room") or {}).get("room_type") == "event"
+        melted_refs = [(eff_session, eff_serial)] if eff_session and eff_serial > 0 else []
+        disabled_melted, melted_err = _extract_disabled_melted(
+            save_path, floor=floor, require_combat=False, frames_root=eff_frames_root,
+            candidate_refs=melted_refs, backend=room_backend,
+        )
+        if melted_err:
+            return {"schema": SPEC_SCHEMA, "ok": False, "error": melted_err}
+
+        room_prefix: list[dict] = []
+        try:
+            if ledger is None and eff_session and eff_serial > 0:
+                ledger = review.reward_actions.load(rlog, run)
+            if post_room and map_state is None and ledger is not None:
+                room_prefix = _extract_reward_prefix_steps(ledger, floor, eff_session, eff_serial, review_category)
+            elif not finished_event and ledger is not None:
+                room_prefix, prefix_err = _room_prefix_steps(
+                    run, floor, eff_session, eff_serial, frames_root=eff_frames_root,
+                    backend=room_backend, ledger=ledger, after_combat=post_room,
+                )
+                if prefix_err:
+                    return {"schema": SPEC_SCHEMA, "ok": False, "error": prefix_err}
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            return {"schema": SPEC_SCHEMA, "ok": False, "error": f"无法核实第 {floor} 层前序操作。{exc}"}
 
         expected_state: dict = {
             "floor": floor,
@@ -768,7 +924,11 @@ def build_practice_spec(
         }
         # Prefer authoritative post-entry / post-prefix state from the recorded target .bin frame
         # (e.g. Act 1 Floor 1 A6+ entry HP loss or mid-shop gold/deck after prefix purchases).
-        room_frame_summary = _extract_frame_room_summary(room_frame_file) if room_frame_file is not None else {}
+        room_frame_summary = _extract_frame_room_summary(room_frame_file, backend=room_backend)
+        if map_state is not None:
+            if not room_frame_summary:
+                return {"schema": SPEC_SCHEMA, "ok": False, "error": "缺少选路前的角色状态。"}
+            expected_state.update(map_state)
         if room_frame_summary:
             expected_state.update(room_frame_summary)
         elif not room_prefix:
@@ -778,7 +938,8 @@ def build_practice_spec(
                 save_summary.pop("hp", None)
             expected_state.update(save_summary)
 
-        spec_label = label or (f"第 {floor} 层 · 战后" if post_room else f"第 {floor} 层")
+        stage = " · 选路前" if map_state is not None else " · 战后" if post_room else ""
+        spec_label = label or f"第 {floor} 层{stage}"
         return {
             "schema": SPEC_SCHEMA,
             "ok": True,
@@ -795,6 +956,7 @@ def build_practice_spec(
             "act": act_idx,
             "postRoom": post_room,
             "openShopInventory": open_shop,
+            "openMap": map_state is not None,
             "label": spec_label,
             "roomPrefixSteps": room_prefix,
             "eventPrefixSteps": [],
@@ -848,7 +1010,12 @@ def build_practice_spec(
         resolved_seq = 0
         boundary_kind = "TurnStart"
         target_rec: dict | None = None
+        verified_opening = None
         if attempt is not None:
+            committed_serial = eff_serial
+            if not target_seq and eff_session and eff_serial > 0:
+                committed_serial, verified_opening = _selection_commit(
+                    attempt["actions"], eff_session, eff_serial, eff_frames_root / eff_session, floor, turn)
             try:
                 prefix_actions, resolved_seq, boundary_kind, target_rec = _slice_combat_actions(
                     attempt["actions"],
@@ -856,7 +1023,7 @@ def build_practice_spec(
                     target_step=step,
                     target_seq=target_seq,
                     advisor_session=eff_session,
-                    advisor_serial=eff_serial,
+                    advisor_serial=committed_serial,
                 )
             except ValueError as ex:
                 return {"schema": SPEC_SCHEMA, "ok": False, "error": str(ex)}
@@ -891,15 +1058,32 @@ def build_practice_spec(
             target_frame_sess = str(begin.get("session") or "")
             target_frame_ser = int(begin.get("serial") or 0)
 
-        # Enrich expectedState with full hand/enemies/potions/relics/piles from the recorded .bin frame
-        # only when the target action's serial is uniquely owned by that action (or first in a burst).
+        # A shared frame describes the state *before* the first action only. For
+        # later actions the host must verify the missing inputs before AI handoff.
+        shared_with_prefix = target_frame_ser > 0 and any(
+            a.get("session") == target_frame_sess and a.get("serial") == target_frame_ser
+            for a in prefix_actions
+        )
         target_frame_file = _find_frame_file(eff_frames_root, target_frame_sess, target_frame_ser)
+        choice_sha = ""
+        advisor_error = ""
+        if boundary_kind == "PendingChoice":
+            try:
+                if target_frame_file is None or shared_with_prefix:
+                    raise ValueError("缺少独立的选牌画面")
+                target_frame_ser, target_frame_file, choice_sha = verified_opening or _selection_opening(
+                    target_frame_file.parent, target_frame_ser, floor, expected_state["round"],
+                    _load_recording_backend(),
+                )
+                if any(a.get("session") == target_frame_sess and a.get("serial", 0) >= target_frame_ser
+                       for a in prefix_actions):
+                    raise ValueError("选牌画面与已重放的操作重叠")
+            except (OSError, ValueError, IndexError, KeyError, TypeError) as exc:
+                advisor_error = str(exc)
+                target_frame_file = None
+                target_frame_ser = 0
+                choice_sha = ""
         if target_frame_file is not None:
-            # Verify no earlier prefix action shared this exact (session, serial) (mid-burst frame would be stale).
-            shared_with_prefix = any(
-                str(a.get("session") or "") == target_frame_sess and int(a.get("serial") or 0) == target_frame_ser
-                for a in prefix_actions
-            )
             if not shared_with_prefix:
                 frame_summary = _extract_frame_combat_summary(target_frame_file)
                 if frame_summary:
@@ -927,7 +1111,7 @@ def build_practice_spec(
             "kind": "combat",
             "character": _run_character(run),
             "advisorSession": target_frame_sess or eff_session,
-            "advisorSerial": target_frame_ser or eff_serial,
+            "advisorSerial": target_frame_ser,
             "runHash": run_hash,
             "checkpointPath": str(save_path),
             "checkpointHash": _file_sha256(save_path),
@@ -946,6 +1130,9 @@ def build_practice_spec(
                 "targetSeq": resolved_seq,
                 "advisorSession": target_frame_sess,
                 "advisorSerial": target_frame_ser,
+                "advisorError": advisor_error,
+                "choiceBodySha": choice_sha,
+                "replayBurst": shared_with_prefix and not advisor_error,
                 "boundaryKind": boundary_kind,
                 "prefixActions": prefix_actions,
             },

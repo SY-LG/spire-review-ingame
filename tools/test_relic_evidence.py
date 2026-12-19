@@ -1,0 +1,147 @@
+"""Synthetic Advisor frames exercise generic replay checks without a run or model."""
+import base64
+import hashlib
+import io
+import json
+from pathlib import Path
+from queue import Queue
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/bridge"))
+import combat_replay
+import review
+import reward_actions
+import room_replay
+
+sys.path.insert(0, str(review.search_game() / "server"))
+import branch_frames
+from spire import schema as s
+from spire.proto import parse_frame
+
+
+VOCAB = NS(name=lambda category, i: f"ITEM_{i}" if category == "relic"
+           else {1: "Normal", 2: "Active", 3: "Disabled"}.get(i))
+DIGEST = "A" * 64
+
+
+def frame(status=1, counter=3, *, item=7, pos=0, flags=0, zone=s.ItemZone.OWNED,
+          floor=31, combat=False, digest=DIGEST, duplicate=False, gold=50):
+    header = np.zeros(s.DATA_OFFSET // 4, dtype="<i4")
+    header[s.H.MAGIC] = s.FRAME_MAGIC
+    header[s.H.SCHEMA_VERSION] = s.SCHEMA_VERSION
+    header[s.H.MSG_TYPE] = s.MsgType.OBS
+    header[s.H.N_TABLES] = s.N_TABLES
+    header[s.H.GLOBAL_LEN] = s.GLOBAL_LEN
+    template = NS(payload=header.tobytes(), header=header, directory=[(0, 0, 0, s.DATA_OFFSET)])
+    tables = {k: np.zeros((0, s.N_COLS[k]), dtype="<i4") for k in s.Table}
+    seats = tables[s.Table.SEATS] = np.zeros((1, s.N_COLS[s.Table.SEATS]), dtype="<i4")
+    seats[0, s.SeatCol.GOLD] = gold
+    col = s.RelicCol
+    rows = tables[s.Table.RELICS] = np.zeros((2 if duplicate else 1, s.N_COLS[s.Table.RELICS]), dtype="<i4")
+    rows[:, [col.POS, col.ZONE, col.RELIC_ID, col.COUNTER, col.STATUS, col.FLAGS]] = (
+        pos, zone, item, counter, status, flags)
+    values = {s.G.KIND: s.Kind.COMBAT if combat else s.Kind.REWARD, s.G.TOTAL_FLOOR: floor,
+              s.G.N_SEATS: 1, s.G.IN_COMBAT: int(combat)}
+    raw = branch_frames.pack(template, tables, globals_=values)
+    return reward_actions.DecisionFrame(parse_frame(raw, verify_hashes=True), digest, "unused")
+
+
+class RoomTests(unittest.TestCase):
+    def test_both_activation_directions_with_unrelated_ids_and_counts(self):
+        for item, counter, was, status in [(7, 3, 2, 1), (29, 0, 1, 2)]:
+            host = frame(was, counter, item=item)
+            observed = frame(status, counter, item=item)
+            states = room_replay.counter_activation_states(host, observed, s, VOCAB)
+            self.assertEqual(states, (dict(pos=0, id=f"ITEM_{item}", counter=counter,
+                                           was=VOCAB.name("", was), status=VOCAB.name("", status),
+                                           digest=DIGEST),))
+            self.assertFalse(room_replay.exact_public_match(host, observed, s))
+            self.assertEqual(host.table(s.Table.RELICS)[0, s.RelicCol.STATUS], was)
+
+    def test_reject_other_fields_missing_evidence_and_unsupported_states(self):
+        for entry in (None, frame(), frame(2, digest=None), frame(2, digest="B" * 64), frame(2, floor=32),
+                      frame(2, pos=1), frame(2, item=9), frame(2, counter=4), frame(2, gold=52),
+                      frame(2, duplicate=True), frame(3), frame(99)):
+            self.assertFalse(room_replay.counter_activation_states(frame(), entry, s, VOCAB))
+        for args in (dict(combat=True), dict(counter=-1), dict(zone=s.ItemZone.OFFER),
+                     dict(flags=s.RelicFlag.USED_UP), dict(flags=s.RelicFlag.WAX | s.RelicFlag.MELTED)):
+            self.assertFalse(room_replay.counter_activation_states(frame(**args), frame(2, **args), s, VOCAB))
+
+    def test_no_evidence_borrowed_from_later_visits(self):
+        first = frame(2, digest=None)
+        trace = [(1, frame(2, floor=30), 1), (2, first, 1), (3, frame(2), 0)]
+        self.assertIs(room_replay.room_entry(frame(), trace, s), first)
+
+    def test_duplicate_slot_cannot_be_certified(self):
+        raw = frame(duplicate=True).frame
+        evidence = dict(ids=["ITEM_7", "ITEM_7"], counters=[3, 3], digest=DIGEST)
+        self.assertIs(reward_actions.certified_frame(raw, evidence, NS(schema=s), VOCAB), raw)
+
+    def test_hints_scoped_to_one_native_request(self):
+        process = room_replay.ReplayProcess(Path("unused"))
+        process.process = NS(stdin=io.StringIO())
+        process.messages = Queue()
+        states = room_replay.counter_activation_states(frame(), frame(2), s, VOCAB)
+        for hints in (states, ()):
+            process.messages.put('{"frame": "AQID"}')
+            process.request(Path("sample.save"), [1], 0, 0, 123, counter_states=hints)
+        sent = [json.loads(row)["counterStates"] for row in process.process.stdin.getvalue().splitlines()]
+        self.assertEqual(sent, [list(states), []])
+
+
+class CombatTests(unittest.TestCase):
+    def test_lag_requires_convergence_or_terminal_evidence(self):
+        host = frame(counter=0, combat=True).payload
+        delayed = frame(counter=3, combat=True).payload
+        verify = combat_replay.verified_combat_frame
+        self.assertTrue(verify(host, host))
+        self.assertFalse(verify(host, delayed))
+        self.assertTrue(verify(host, delayed, next_match=True))
+        self.assertTrue(verify(host, delayed, end_relic_verified=True))
+        self.assertFalse(verify(delayed, host, next_match=True))
+        for change in (dict(item=2), dict(status=2), dict(gold=51), dict(pos=1)):
+            self.assertFalse(verify(host, frame(combat=True, **change).payload, next_match=True))
+        bad = bytearray(delayed)
+        bad[s.DIR_OFFSET + (int(s.Table.RELICS) * s.DIR_STRIDE + 4) * 4] ^= 1
+        self.assertFalse(verify(host, bad, next_match=True))
+        self.assertFalse(verify(bytes(64), bytes(64), next_match=True))
+
+    def test_a_tolerated_melted_counter_is_not_a_witness(self):
+        digests, steps = [], []
+        with TemporaryDirectory() as root:
+            session = Path(root) / "s"
+            session.mkdir()
+            for n, flags in enumerate((0, s.RelicFlag.WAX | s.RelicFlag.MELTED), 1):
+                host = frame(counter=0, combat=True, flags=flags).payload
+                delayed = frame(combat=True, flags=flags).payload
+                (session / f"{n:05d}-sample.bin").write_bytes(delayed)
+                digests.append(dict(seq=n, session="s", serial=n, bodySha=hashlib.sha256(host[64:]).hexdigest()))
+                steps.append(dict(frame=base64.b64encode(host).decode()))
+            result = combat_replay.verify_frame_digests(digests, Path(root), steps)
+            self.assertEqual(result["matched"], 1)
+            self.assertEqual([e["serial"] for e in result["mismatched"]], [1])
+
+    def test_automatic_peeks_do_not_advance_action_or_model_history(self):
+        tracker = Mock()
+        model = Mock()
+        model.make_trackers.return_value = NS(history=tracker, cycle=None)
+        model.tok.encode_batch.return_value = NS(samples=[object()])
+        raw = base64.b64encode(frame(combat=True).payload).decode()
+        steps = [dict(turn=1, frame=raw, action=i) for i in (5, 0, 3)]
+        with patch.dict(sys.modules, {"infer": NS(_snapshot_cycle=None)}):
+            contexts = combat_replay.build_turn_contexts(NS(model=model), steps,
+                                                         capture_steps={1, 2}, peek_steps={1})
+        self.assertEqual([v["prev_action"] for v in contexts.values()], [5, 5])
+        self.assertEqual(contexts[1]["ux_steps"], contexts[2]["ux_steps"])
+        self.assertEqual(tracker.observe.call_count, 2)
+        self.assertEqual(tracker.record.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

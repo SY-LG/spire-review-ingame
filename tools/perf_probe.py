@@ -54,7 +54,7 @@ def install():
 
     def native(frame, replay, backend, file, actions, fork=-1, seed=0):
         start = file if isinstance(file, room_replay.ReplayStart) else room_replay.ReplayStart(file, ())
-        key = [start.path.name, list(actions), fork, seed, start.disabled_melted]
+        key = [start.path.name, list(actions), fork, seed, start.disabled_melted, start.counter_states]
         value = None if frame is None else [digest(frame.payload, backend.schema), getattr(frame, "relic_digest", None)]
         return key, value
 
@@ -68,8 +68,8 @@ def install():
             value = [score, [[i, d.hex(), relic] for i, d, relic in trajectory]]
         return identity, value
 
-    def request(output, client, file, actions, flags, fork=-1, seed=0, disabled_melted=()):
-        return [file.name, list(actions), flags, fork, seed, disabled_melted], client.evidence
+    def request(output, client, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=()):
+        return [file.name, list(actions), flags, fork, seed, disabled_melted, counter_states], client.evidence
 
     measure(review.SpireNetBackend, "evaluate", inference)
     measure(room_replay.RoomReplay, "_native", native)

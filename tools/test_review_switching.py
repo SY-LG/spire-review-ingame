@@ -11,11 +11,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / "source/ReviewMod.cs").read_text(encoding="utf-8")
-worker = source[source.index("internal sealed class ReviewWorker"):source.index("internal sealed class ReviewView")]
+worker = source[source.index("internal sealed class ReviewWorker"):source.index("internal sealed partial class ReviewView")]
 models = source[source.index("internal sealed class RunIndex"):]
 view = source[source.index("    private RunChoice? SelectedRun"):source.index("    private void Display(Report report")]
 view = view.replace("ReviewWorker.ReadSaved", "FakeWorker.ReadSaved")
-details = source[source.index("    private static IEnumerable<string> CombatDetails("):source.index("    private static string? GapBetween(")]
+details = source[source.index("    private static string Delta("):source.index("    private static string? GapBetween(")]
 details += source[source.index("    private static string Percent("):source.index("    private static Font CreateFont(")]
 
 harness = r'''
@@ -67,8 +67,9 @@ class ViewTests {
         _backgroundStatus = new(), _captureStatus = new(), _refresh = new(),
         _analyze = new(), _reanalyze = new();
     Recorder? _checkpoints;
-    enum Tab { Curve }
-    void Switch(Tab tab) { }
+    enum Tab { Curve, Battles }
+    Tab _tab;
+    void Switch(Tab tab) { _tab=tab; }
     void Display(Report report, bool preserveSelection = false) { _report = report; }
     public static void Check(bool condition, string name) {
         if (!condition) throw new Exception(name);
@@ -90,9 +91,11 @@ class ViewTests {
         v.Browse();
         Check(v._readTask is null && v._worker.Starts == 1 && v._mainStatus.Text == "正在分析这局…",
             "double-clicking an active run does not reopen it before its first preview");
+        v._tab=Tab.Battles;
         var b = new Report { Title = "B saved" };
         v._saved["B"] = b;
         v._selectedRun = 1; v.Browse();
+        Check(v._tab==Tab.Battles,"browse from battle timeline preserves battle tab");
         Check(v._report == b && v._worker.Stops == 0 && v._worker.Starts == 1, "browse cached B while A continues");
         var partial = new Report { Title = "A partial" };
         v._worker.Preview = partial; v.CompletePending();
@@ -172,29 +175,15 @@ class Program {
     }
 }
 class DetailTests {
+    // No background battle scan in this view-only harness.
+    private IEnumerable<string>? ActualPotions(Position p) => p.Battle?.PotionsUsed;
     public static void Run() {
         CheckChoiceLoss();
         CheckComparisonRefresh();
-        var pos = new Position { Hp = 45, MaxHp = 80, Chosen = "实选牌", Pwin = .35, ActionAfterPwin = .38,
-            Context = new HandContext { Block = 12, Energy = 0, Buffs = new() { "虚弱 1" },
-                Hand = new() { "打击" }, Potions = new() { "火焰药水" }, Enemies = new() {
-                    new() { Name = "测试敌人", Number = 1, Health = "30 / 50", Block = 8, Alive = true,
-                        Buffs = new() { "力量 2" }, Intents = new() { "攻击 8×2" } },
-                    new() { Name = "测试敌人", Number = 2, Health = "20 / 50", Block = 0, Alive = true,
-                        Buffs = new(), Intents = new() { "隐藏" } }
-                } }
-        };
-        var text = string.Join("\n", CombatDetails(pos));
-        ViewTests.Check(text.Contains("测试敌人①  30 / 50    格挡 8") &&
-            text.Contains("测试敌人②  20 / 50    格挡 0"), "enemy health and block share a line; duplicate names numbered");
-        ViewTests.Check(text.Contains("血量  45 / 80    格挡 12") && text.Contains("能量  0    Buff：虚弱 1"),
-            "player block next to health and zero energy remains visible");
-        ViewTests.Check(text.Contains("手牌  打击") && text.Contains("药水  火焰药水") &&
-            text.Contains("实选牌  ·  实选") && text.Contains("35.0% → 38.0%"), "hand potions actual choice and win-rate arrow retained");
-        ViewTests.Check(text.Contains("Buff：无") && text.Contains("意图：隐藏"), "empty buffs and hidden intent are distinct");
-        pos.Context = null;
-        text = string.Join("\n", CombatDetails(pos));
-        ViewTests.Check(text.Contains("敌人状态未记录") && text.Contains("药水  未记录"), "missing combat data never claims empty inventory");
+        var opt = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        var report = JsonSerializer.Deserialize<Report>("""{"character":"REGENT","decisions":[{"context":{"stars":3,"energy":0}},{"context":{"stars":0}},{"context":{}}]}""", opt)!;
+        ViewTests.Check(report.Character=="REGENT" && report.Decisions[0].Context?.Stars==3 && report.Decisions[0].Context?.Energy==0,"independent resources");
+        ViewTests.Check(report.Decisions[1].Context?.Stars==0 && report.Decisions[2].Context?.Stars is null,"zero and missing stars remain distinct");
     }
 
     static void CheckComparisonRefresh() {
@@ -242,6 +231,17 @@ class DetailTests {
                                      new() { Label = "备选", Win = other, ReplaySamples = 4 } }
         };
         var rest = ChoicePoint("休息", .6609, .6329, .3112);
+        var lethal = ChoicePoint("实选", .1267, .126, 0);
+        lethal.Pwin = .1657;
+        var alt = lethal.ChoiceResults[1];
+        ViewTests.Check(ComparisonRows(lethal).Last().Label == "备选", "model zero is not a death");
+        alt.DeathSamples = 4;
+        ViewTests.Check(ComparisonRows(lethal).Last() is {Label:"备选（死亡）", Win:0, Delta:"-12.60"} &&
+            ComparisonRows(lethal).First().Peak && lethal.ChoiceLoss == 0, "death is a comparable outcome");
+        alt.DeathSamples = 2;
+        alt.Win = .06;
+        ViewTests.Check(ComparisonRows(lethal).Last().Label == "备选（2/4 次死亡）",
+            "partial deaths keep the mean");
         var card = ChoicePoint("双重打击", .8277, .8305, .8455);
         var skip = ChoicePoint("跳过", .7666, .6933, .7486);
         var route = ChoicePoint("右路", .70, .67, .70);
@@ -396,7 +396,7 @@ class DetailTests {
             "gold annotations apply to played choices as well");
         shopExit.GoldBefore = 514;
         shopExit.GoldAfter = 225;
-        ViewTests.Check(ReviewDetails(shopExit).Contains("本次购物金币  514 → 225"),
+        ViewTests.Check(new DetailTests().ReviewDetails(shopExit).Contains("本次购物金币  514 → 225"),
             "shop summary describes whole-visit gold");
         ViewTests.Check(random.ChoiceLoss == 0 && ComparisonSummary(random).Contains("-4.49 个百分点") &&
             ComparisonSummary(random).Contains("选择损失  0.00 个百分点"),

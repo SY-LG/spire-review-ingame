@@ -54,6 +54,24 @@ def fixture():
 
 
 class CombatContextTests(unittest.TestCase):
+    def test_pre_action_stars_are_not_energy_or_stars_gained_this_turn(self):
+        _, seat, _ = fixture()
+        seat[s.SeatCol.PRIVATE_VISIBLE] = 1
+        seat[s.SeatCol.ENERGY] = 1
+        seat[s.SeatCol.STARS_GAINED_TURN] = 5
+        for value in (3, 0, 11):
+            seat[s.SeatCol.STARS] = value
+            self.assertEqual(review.hand_stars(seat, s), value)
+
+    def test_missing_or_hidden_stars_are_unknown(self):
+        _, seat, _ = fixture()
+        self.assertIsNone(review.hand_stars(None, s))
+        seat[s.SeatCol.STARS] = 4
+        self.assertIsNone(review.hand_stars(seat, s))
+        seat[s.SeatCol.PRIVATE_VISIBLE] = 1
+        seat[s.SeatCol.STARS] = -1
+        self.assertIsNone(review.hand_stars(seat, s))
+
     def extract(self, frame, seat):
         return review.combat_context(frame, s, Vocab(),
                                      {"monster": {"TEST_ENEMY": "测试敌人"},

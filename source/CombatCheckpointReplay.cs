@@ -114,14 +114,34 @@ public static class CombatCheckpointReplay
         var resolvedHostActions = new List<int>();
         object? finalSnapshot = null;
 
-        void RecordStepFrame(int turn, int chosenAction)
+        // A queued potion can share the final CardSelect observation with the choice.
+        // It still executes as its own matched action, with no intervening Advisor poll.
+        RecordedAction? queuedChoice = null;
+        int choiceStartStep = -1;
+
+        void RecordDigest(RecordedAction rec, long serial)
         {
+            if (serial <= 0 || encoder.Payload.Length <= 64) return;
+            var bodySha = Convert.ToHexString(SHA256.HashData(encoder.Payload.Slice(64))).ToLowerInvariant();
+            frameDigests.Add(new { seq = rec.Seq, serial, session = rec.Session, bodySha });
+        }
+
+        // actIdx advances once per committed input. While draining a selection it
+        // stays immediately after its owner, including the optional confirmation.
+        int actionStartStep = 0;
+        void RecordStepFrame(int turn, int chosenAction, string phase)
+        {
+            if (queuedChoice is { } choice)
+                RecordDigest(choice, choice.Serial - choice.CombatCards!.Length + (hostStep - choiceStartStep));
             if (captureFrames && encoder.Payload.Length > 0)
             {
                 stepFrames.Add(new
                 {
                     turn,
                     step = hostStep,
+                    seq = recordedActions[actIdx - 1].Seq,
+                    substep = hostStep - actionStartStep,
+                    phase,
                     action = chosenAction,
                     frame = Convert.ToBase64String(encoder.Payload),
                 });
@@ -154,10 +174,53 @@ public static class CombatCheckpointReplay
             }
 
             combatStarted = true;
-            encoder.EncodeDecision(decision, 1, hostStep, 0);
+            int curTurn = combat!.RoundNumber;
+            if (queuedChoice is null && !pendingChoiceNeedsConfirm && actIdx < recordedActions.Length
+                && recordedActions[actIdx].QueuedFromPick >= 0)
+            {
+                queuedChoice = recordedActions[actIdx];
+                choiceStartStep = hostStep;
+            }
+
+            PotionModel? pendingPotion = null;
+            bool applyingQueuedPotion = false;
+            if (queuedChoice is { } choice)
+            {
+                int pick = hostStep - choiceStartStep;
+                int count = choice.CombatCards?.Length ?? 0;
+                int useIndex = pick == 0 ? actIdx + 1 : actIdx;
+                var use = useIndex < recordedActions.Length ? recordedActions[useIndex] : null;
+                applyingQueuedPotion = pick == count + 1;
+                if (choice.Verb != "choice_result" || count == 0 || choice.QueuedFromPick > count
+                    || choice.Round != curTurn || choice.Serial <= count || choice.Session.Length == 0
+                    || use is null || use.Verb != "use_potion" || use.Seq != choice.Seq + 1
+                    || use.Session != choice.Session || use.Serial != choice.Serial || use.Round != curTurn
+                    || use.Slot < 0 || use.Slot >= player.PotionSlots.Count
+                    || player.PotionSlots[use.Slot] is not { } potion || potion.Id.Entry != use.PotionId
+                    || (applyingQueuedPotion ? decision.Kind != DecisionKind.Combat : decision.Kind != DecisionKind.CardSelect)
+                    || (pick == count && FindVerb(decision, Verb.ConfirmSelection) < 0))
+                {
+                    error = $"seq={choice.Seq} T{curTurn}: queued potion or selection phase mismatch";
+                    throw new PolicyStopException(error);
+                }
+                if (!applyingQueuedPotion && pick >= choice.QueuedFromPick)
+                    pendingPotion = potion;
+            }
+
+            // Restore the live request flag only while observing the selection. EnqueueManualUse
+            // here would also schedule an effect, duplicating the subsequent use_potion action.
+            bool wasQueued = pendingPotion?.IsQueued ?? false;
+            try
+            {
+                if (pendingPotion is not null) pendingPotion.IsQueued = true;
+                encoder.EncodeDecision(decision, 1, hostStep, 0);
+            }
+            finally
+            {
+                if (pendingPotion is not null) pendingPotion.IsQueued = wasQueued;
+            }
 
             // Capture unified turn boundary snapshot: first player decision of turn T
-            int curTurn = combat!.RoundNumber;
             if (curTurn > lastTurnCaptured)
             {
                 lastTurnCaptured = curTurn;
@@ -178,7 +241,7 @@ public static class CombatCheckpointReplay
                             error = $"choice_result item mismatch at T{curTurn} ({DescribePick(pick)})";
                             throw new PolicyStopException(error);
                         }
-                        RecordStepFrame(curTurn, idx);
+                        RecordStepFrame(curTurn, idx, "pick");
                         resolvedHostActions.Add(idx);
                         hostStep++;
                         return idx;
@@ -189,7 +252,7 @@ public static class CombatCheckpointReplay
                         int confirmIdx = FindVerb(decision, Verb.ConfirmSelection);
                         if (confirmIdx >= 0)
                         {
-                            RecordStepFrame(curTurn, confirmIdx);
+                            RecordStepFrame(curTurn, confirmIdx, "confirm");
                             resolvedHostActions.Add(confirmIdx);
                             hostStep++;
                             return confirmIdx;
@@ -199,7 +262,11 @@ public static class CombatCheckpointReplay
                 else
                 {
                     // Selection closed automatically after picking the last required card
-                    pendingChoiceItems.Clear();
+                    if (pendingChoiceItems.Count != 0)
+                    {
+                        error = $"seq={recordedActions[actIdx-1].Seq} T{curTurn}: selection closed with unconsumed picks";
+                        throw new PolicyStopException(error);
+                    }
                     pendingChoiceNeedsConfirm = false;
                 }
             }
@@ -212,6 +279,7 @@ public static class CombatCheckpointReplay
             }
 
             var rec = recordedActions[actIdx++];
+            actionStartStep = hostStep;
 
             // Expand choice_result into sub-picks
             if (rec.Verb == "choice_result")
@@ -232,7 +300,7 @@ public static class CombatCheckpointReplay
                         error = $"seq={rec.Seq} T{curTurn}: empty choice_result with no skip/confirm";
                         throw new PolicyStopException(error);
                     }
-                    RecordStepFrame(curTurn, skipIdx);
+                    RecordStepFrame(curTurn, skipIdx, "empty");
                     resolvedHostActions.Add(skipIdx);
                     hostStep++;
                     return skipIdx;
@@ -246,7 +314,7 @@ public static class CombatCheckpointReplay
                     error = $"seq={rec.Seq} T{curTurn}: choice_result first pick mismatch ({DescribePick(picks[0])})";
                     throw new PolicyStopException(error);
                 }
-                RecordStepFrame(curTurn, firstIdx);
+                RecordStepFrame(curTurn, firstIdx, "pick");
                 resolvedHostActions.Add(firstIdx);
                 hostStep++;
                 return firstIdx;
@@ -267,15 +335,12 @@ public static class CombatCheckpointReplay
             }
             CheckStepState(rec, player, curTurn, cardCost, stepMismatches);
 
-            // L3 frame body digest (exclude 64-byte transport/timing header) for frames with Advisor serial
-            if (rec.Serial > 0 && encoder.Payload.Length > 64)
-            {
-                var body = encoder.Payload.Slice(64);
-                var bodySha = Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
-                frameDigests.Add(new { seq = rec.Seq, serial = rec.Serial, session = rec.Session, bodySha });
-            }
+            if (applyingQueuedPotion)
+                queuedChoice = null; // The shared serial belongs to the preceding confirmation.
+            else
+                RecordDigest(rec, rec.Serial);
 
-            RecordStepFrame(curTurn, matched);
+            RecordStepFrame(curTurn, matched, "action");
             resolvedHostActions.Add(matched);
             hostStep++;
             return matched;
@@ -336,6 +401,8 @@ public static class CombatCheckpointReplay
             {
                 error = $"unconsumed_recorded_actions:{actIdx}/{recordedActions.Length}";
             }
+            if (error is null && pendingChoiceItems.Count > 0)
+                error = $"unconsumed_choice_picks:{pendingChoiceItems.Count}";
         }
 
         return new
@@ -1097,6 +1164,7 @@ public static class CombatCheckpointReplay
     {
         var rec = new RecordedAction
         {
+            QueuedFromPick = GetInt(el, "queuedFromPick", -1),
             Seq = el.TryGetProperty("seq", out var sEl) ? sEl.GetInt64() : 0,
             Round = el.TryGetProperty("round", out var rEl) ? rEl.GetInt32() : 0,
             Verb = el.TryGetProperty("verb", out var vEl) ? (vEl.GetString() ?? "") : "",
@@ -1159,6 +1227,7 @@ public static class CombatCheckpointReplay
 
     private sealed class RecordedAction
     {
+        public int QueuedFromPick = -1;
         public long Seq;
         public int Round;
         public string Verb = "";

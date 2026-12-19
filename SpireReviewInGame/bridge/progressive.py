@@ -149,9 +149,16 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
             groups[(floor, folder)] = floor_entries
 
     finished_sources = set()
+    backend = None
 
     def report(complete=False):
-        result = review.assemble_report(run, run_path, history, sessions, list(rows.values()), errors, reward_log,
+        decisions = list(rows.values())
+        if complete:
+            import combat_steps
+            decisions = combat_steps.complete(run, decisions, errors, mod, advisor, sessions, character, progress,
+                                               backend=backend, desktop=desktop, replay_dir=replay_dir,
+                                               check=check_cancelled)
+        result = review.assemble_report(run, run_path, history, sessions, decisions, errors, reward_log,
                                         finished_sources=None if complete else finished_sources)
         if complete and replay is not None:
             if not replay.client.failed:

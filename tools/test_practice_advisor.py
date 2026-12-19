@@ -108,27 +108,23 @@ class PracticeAdvisorTests(unittest.TestCase):
         *,
         extra_entries: list[tuple[int, bool]] | None = None,
         picked_logs: dict | None = None,
+        burst: bool = False,
     ):
         with tempfile.TemporaryDirectory() as td:
             adv_dir = Path(td)
             sess = "test-sess-1"
             folder = adv_dir / "frames" / sess
             folder.mkdir(parents=True)
-            entries = []
             for serial, auto, frame, _actual, _chosen in records:
                 fname = f"{serial:05d}-{'Combat-auto' if auto else 'Combat'}.bin"
                 p = folder / fname
                 p.write_bytes(_make_obs_frame(frame.episode_id, frame.step_id))
-                entries.append((p, serial, auto, "Combat"))
             for serial, auto in (extra_entries or ()):
                 fname = f"{serial:05d}-{'Combat-auto' if auto else 'Combat'}.bin"
                 p = folder / fname
                 p.write_bytes(b"CORRUPT")
-                entries.append((p, serial, auto, "Combat"))
-            entries.sort(key=lambda e: e[1])
 
             with mock.patch.object(practice_advisor.review, "RecordingBackend", _FakeBackend), \
-                 mock.patch.object(practice_advisor.review, "frame_files", return_value=entries), \
                  mock.patch.object(practice_advisor.review, "picked_actions", return_value=picked_logs or {}), \
                  mock.patch.object(
                      practice_advisor.review,
@@ -136,7 +132,7 @@ class PracticeAdvisorTests(unittest.TestCase):
                      return_value=[(s, None, a, f, act, ch) for s, a, f, act, ch in records],
                  ):
                 return practice_advisor.extract_floor_prefix(
-                    sess, floor, target_serial, advisor_dir=adv_dir, advisor_mod=adv_dir
+                    sess, floor, target_serial, advisor_dir=adv_dir, advisor_mod=adv_dir, burst=burst
                 )
 
     def test_extract_skips_auto_and_keeps_valid_floor_prefix(self):
@@ -166,6 +162,22 @@ class PracticeAdvisorTests(unittest.TestCase):
         assert res is not None
         self.assertEqual([x["serial"] for x in res["prefix"]], [5499, 5500])
         self.assertEqual([x["chosen"] for x in res["prefix"]], [4, -1])
+
+    def test_auto_anchor_only_for_a_forced_input_before_a_verified_burst(self):
+        rows = [
+            (20, False, _FakeFrame(floor=2, kind=1, ep=6, step=9, n_actions=4), True, 2),
+            (21, True, _FakeFrame(floor=2, kind=1, ep=6, step=10, n_actions=1), False, -1),
+        ]
+        self.assertIsNone(self._run_extract(rows, 2, 21)[0])
+        extracted, err = self._run_extract(rows, 2, 21, burst=True)
+        self.assertIsNone(err)
+        self.assertTrue(extracted["targetAutomatic"])
+        self.assertEqual([item["serial"] for item in extracted["prefix"]], [20])
+        rows[-1][2].n_actions = 2
+        self.assertIsNone(self._run_extract(rows, 2, 21, burst=True)[0])
+        rows[-1][2].n_actions = 1
+        rows[-1][2].kind = 5
+        self.assertIsNone(self._run_extract(rows, 2, 21, burst=True)[0])
 
     def test_rebuild_allows_expected_trackers_reset_after_chosen_minus_one(self):
         calls: list[tuple[dict, bytes]] = []
@@ -311,6 +323,55 @@ class PracticeAdvisorTests(unittest.TestCase):
         self.assertEqual(calls[3][0]["prev_action"], 5)
         self.assertEqual(calls[3][0]["prev_step_id"], 1)
 
+    def test_rebuild_replays_verified_burst_only_up_to_the_requested_action(self):
+        calls = []
+        scan = _make_obs_frame(6, 10)
+        extracted = dict(character="FOOL", vocabHash=0x11223344, catalogHash=0x55667788,
+                         prefix=[dict(raw=scan, chosen=4)])
+        extra = [dict(raw=_make_obs_frame(6, 11), chosen=5),
+                 dict(raw=_make_obs_frame(6, 12), chosen=2)]
+        hello = dict(ok=True, model_character="FOOL", model_file="FOOL.pt", reset_flags=9)
+        args = dict(host="127.0.0.1", port=47800, practice_game="practice-s1", live_episode=8,
+                    advisor_session="s1", floor=2, target_serial=34,
+                    target_seq=9, attempt_id="attempt", run_path=Path("test.run"),
+                    client_factory=lambda **kw: _FakeTcpClient([hello] + [dict(ok=True)] * 4, calls))
+        with mock.patch.object(practice_advisor, "extract_floor_prefix", return_value=(extracted, None)), \
+                mock.patch("practice_burst.verified_prefix", return_value=(extra, "d"*64)) as verified:
+            out = practice_advisor.rebuild_advisor_context(**args)
+            verified.assert_called_once_with(Path("test.run"), 2, "s1", 34, 9, "attempt", 9)
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(out["targetBodySha"], "d"*64)
+            self.assertEqual([c[0]["prev_action"] for c in calls if c[0]["op"] == "infer"], [-1, 4, 5])
+            self.assertEqual((out["lastStepId"], out["lastAction"]), (3, 2))
+            calls.clear()
+            verified.side_effect = ValueError("invalid replay")
+            rejected = practice_advisor.rebuild_advisor_context(**args)
+            self.assertFalse(rejected["ok"])
+            self.assertEqual([c[0]["op"] for c in calls], ["hello"])
+
+    def test_handoff_after_auto_peek_needs_target_proof_but_no_synthetic_decision(self):
+        calls = []
+        hello = dict(ok=True, model_character="FOOL", model_file="FOOL.pt", reset_flags=9)
+        args = dict(host="offline", port=0, practice_game="practice-auto", live_episode=8,
+                    advisor_session="s1", floor=2, target_serial=34,
+                    target_seq=9, attempt_id="attempt", run_path=Path("test.run"),
+                    client_factory=lambda **kw: _FakeTcpClient([hello, dict(ok=True), dict(ok=True)], calls))
+        for peek, sha, expected in ((True, "e"*64, True), (True, "", False), (False, "e"*64, False)):
+            calls.clear()
+            extracted = dict(character="FOOL", targetAutomatic=peek,
+                             prefix=[dict(raw=_make_obs_frame(6, 9), chosen=3)])
+            with mock.patch.object(practice_advisor, "extract_floor_prefix", return_value=(extracted, None)) as read, \
+                    mock.patch("practice_burst.verified_prefix", return_value=([], sha)):
+                result = practice_advisor.rebuild_advisor_context(**args)
+                self.assertTrue(read.call_args.kwargs["burst"])
+                self.assertEqual(result["ok"], expected, result)
+                if expected:
+                    self.assertEqual(result["targetBodySha"], sha)
+                    self.assertEqual((result["prefixCount"], result["lastAction"]), (1, 3))
+                    self.assertEqual([request["op"] for request, _ in calls], ["hello", "reset", "infer"])
+                else:
+                    self.assertEqual([request["op"] for request, _ in calls], ["hello"])
+
     def test_rebuild_aborts_on_unexpected_trackers_reset_and_cleans_up(self):
         calls: list[tuple[dict, bytes]] = []
         extracted = {
@@ -381,6 +442,9 @@ class PracticeAdvisorTests(unittest.TestCase):
         self.assertIsNone(res)
         self.assertIsNotNone(err)
         self.assertIn("#12", err or "")
+        res, err = self._run_extract(records, floor=2, target_serial=13, extra_entries=[(12, True)])
+        self.assertIsNone(err)
+        self.assertIsNotNone(res)
 
     def test_extract_rejects_missing_floor_first_frame_when_prefix_non_empty(self):
         # CI-safe synthetic regression mirroring DEFECT #4885 missing floor-42 first frame #4848 (step 746)

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -34,6 +35,7 @@ internal sealed class PracticeAdvisorRebuildResult
     public int LastStepId { get; set; }
     public string ModelFile { get; set; } = "";
     public string ModelCharacter { get; set; } = "";
+    public string TargetBodySha { get; set; } = "";
     public double ElapsedMs { get; set; }
 }
 
@@ -93,6 +95,7 @@ internal static class PracticeAdvisorController
     private static int _prefixCount;
     private static int _lastAction = -1;
     private static int _lastStepId;
+    private static string _targetBodySha = "";
     private static long _submittedSerial = -1;
     private static Stopwatch? _submittedWatch;
     private static TaskCompletionSource<bool>? _t0ConfirmTcs;
@@ -247,6 +250,11 @@ internal static class PracticeAdvisorController
         if (!string.IsNullOrEmpty(priorGameToReset))
             FireAndForgetReset(priorHost, priorPort, priorGameToReset);
 
+        if (spec.Combat is { AdvisorError.Length: > 0 } blocked)
+        {
+            FailClosed($"Advisor 推理已关闭（{ShortenReason(blocked.AdvisorError)}）", blocked.AdvisorError);
+            return;
+        }
         if (!PracticeSandbox.AdvisorLiveInferenceSupported)
         {
             FailClosed("Advisor 推理已关闭（帧隔离门禁未就绪）", PracticeSandbox.AdvisorLiveUnsupportedReason);
@@ -326,7 +334,7 @@ internal static class PracticeAdvisorController
         {
             res = await RunBridgeRebuildAsync(
                 host, port, practiceGame, liveEpisode,
-                spec.Character ?? "", advisorSession, spec.Floor, advisorSerial,
+                spec, advisorSession, advisorSerial,
                 zeroPrefix, token);
         }
         catch (OperationCanceledException)
@@ -356,6 +364,17 @@ internal static class PracticeAdvisorController
                 return;
             var reason = string.IsNullOrWhiteSpace(res?.Error) ? "未知错误" : res!.Error;
             FailClosed($"Advisor 推理已关闭（{ShortenReason(reason)}）", reason);
+            return;
+        }
+
+        // Selections restart with no cards picked. Reconstructed steps can fall
+        // between two scans. Both need a verified frame for the first live request.
+        var targetBodySha = spec.Combat?.ReplayBurst == true ? res.TargetBodySha : spec.Combat?.ChoiceBodySha ?? "";
+        if (spec.Combat is { ReplayBurst: true } or { BoundaryKind: "PendingChoice" } &&
+            targetBodySha.Length != 64)
+        {
+            FireAndForgetReset(host, port, practiceGame);
+            FailClosed("Advisor 推理已关闭（无法核对接手局面）", "Missing target observation");
             return;
         }
 
@@ -399,6 +418,7 @@ internal static class PracticeAdvisorController
                 _prefixCount = res.PrefixCount;
                 _lastAction = res.LastAction;
                 _lastStepId = res.LastStepId;
+                _targetBodySha = targetBodySha;
                 _submittedSerial = -1;
                 _submittedWatch = null;
                 _lastObservedLiveSerial = -1;
@@ -531,8 +551,22 @@ internal static class PracticeAdvisorController
                 return false;
             }
 
-            req.Header["game"] = _practiceGame;
             var isPeek = req.Header["peek"]?.GetValue<bool>() ?? false;
+            if (_state == AdvisorHandoffState.Pending && _targetBodySha.Length > 0)
+            {
+                if (isPeek)
+                    return false;
+                // OBS v1 has a 64-byte transport header with new episode/step ids.
+                // Compare every byte of the observation, including picks and available actions.
+                if (req.Frame is not { Length: > 64 } ||
+                    !Convert.ToHexString(SHA256.HashData(req.Frame.AsSpan(64)))
+                        .Equals(_targetBodySha, StringComparison.OrdinalIgnoreCase))
+                {
+                    DisableLocked("Advisor 推理已关闭（实际接手局面与录制不一致）", "Target observation mismatch");
+                    return false;
+                }
+            }
+            req.Header["game"] = _practiceGame;
 
             if (_state == AdvisorHandoffState.Pending && !isPeek)
             {
@@ -915,9 +949,8 @@ internal static class PracticeAdvisorController
         int port,
         string practiceGame,
         int liveEpisode,
-        string character,
+        PracticeLaunchSpec spec,
         string advisorSession,
-        int floor,
         long advisorSerial,
         bool zeroPrefix,
         CancellationToken token)
@@ -931,7 +964,7 @@ internal static class PracticeAdvisorController
             "--advisor-port", port.ToString(),
             "--practice-game", practiceGame,
             "--live-episode", liveEpisode.ToString(),
-            "--character", character,
+            "--character", spec.Character,
             "--timeout", RebuildTimeoutSec.ToString(),
         };
         if (zeroPrefix)
@@ -943,9 +976,18 @@ internal static class PracticeAdvisorController
             args.Add("--advisor-session");
             args.Add(advisorSession);
             args.Add("--floor");
-            args.Add(floor.ToString());
+            args.Add(spec.Floor.ToString());
             args.Add("--advisor-serial");
             args.Add(advisorSerial.ToString());
+            if (spec.Combat is { ReplayBurst: true } burst)
+            {
+                args.Add("--run");
+                args.Add(spec.RunPath);
+                args.Add("--target-seq");
+                args.Add(burst.TargetSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                args.Add("--attempt-id");
+                args.Add(burst.AttemptId);
+            }
         }
 
         try

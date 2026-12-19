@@ -6,7 +6,7 @@ ROOM_LABELS = {
 }
 
 
-def _exits(frame, schema):
+def _exits(frame, schema, *, minimum=2):
     if frame.gvals[schema.G.N_SEATS] != 1:
         return {}
     nodes = frame.table(schema.Table.MAP_NODES)
@@ -18,7 +18,7 @@ def _exits(frame, schema):
                 and 0 <= target < len(nodes)
                 and nodes[target, schema.MapNodeCol.STATE] == schema.MapNodeState.REACHABLE):
             exits[index] = target
-    if len(set(exits.values())) != len(exits) or len(exits) < 2:
+    if len(set(exits.values())) != len(exits) or len(exits) < minimum:
         return {}
     return exits
 

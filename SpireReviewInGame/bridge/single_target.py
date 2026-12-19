@@ -43,7 +43,8 @@ def policy(result, legal):
 def summarize(scores, picked, ai, titles, status, conservative, conditional):
     """Compare means, never the winners of individual random draws."""
     rows = [dict(label=titles[i], action=i, played=i == picked, ai=i == ai,
-                 win=fmean(values), replay_samples=len(values)) for i, values in scores.items()]
+                 win=fmean(values), replay_samples=len(values),
+                 death_samples=getattr(values, "death_samples", 0)) for i, values in scores.items()]
     rows.sort(key=lambda r: r["win"], reverse=True)
     loss = None
     if picked is not None:

@@ -18,7 +18,8 @@ internal sealed record PracticeCardPick(
     int[] UpgradeLevels,
     int[] Indexes,
     string? AlternativeOptionId = null,
-    bool Skip = false);
+    bool Skip = false,
+    bool StrictRoomMatch = false);
 
 /// <summary>
 /// Automated card selector for practice fast-forwarding using the game's native
@@ -207,6 +208,18 @@ internal sealed class PracticeCardSelector : ICardSelector
         return true;
     }
 
+    private static bool InterchangeableDeckCards(CardModel left, CardModel right)
+    {
+        // Game equality compares ID, upgrade and enchantment (including amount).
+        // It omits custom saved properties. Do not guess between copies with
+        // state that is absent from the recorded pick, e.g. a tracked counter.
+        var a = left.ToSerializable();
+        var b = right.ToSerializable();
+        return a.Equals(b) && a.Props == null && b.Props == null &&
+               a.Enchantment?.Props == null && b.Enchantment?.Props == null &&
+               left.Affliction == null && right.Affliction == null;
+    }
+
     private List<CardModel> ResolveCards(List<CardModel> options, PracticeCardPick pick, int minSelect, int maxSelect)
     {
         var chosen = new List<CardModel>();
@@ -230,8 +243,15 @@ internal sealed class PracticeCardSelector : ICardSelector
                     if (string.Equals(c.Id.Entry, targetId, StringComparison.OrdinalIgnoreCase) &&
                         (targetUpg < 0 || c.CurrentUpgradeLevel == targetUpg))
                     {
-                        foundIdx = j;
-                        break;
+                        if (foundIdx >= 0 && !InterchangeableDeckCards(options[foundIdx], c))
+                        {
+                            LastError = $"同名同级卡牌 {targetId} 的附魔或状态不同，无法核实实际选中的那一张。";
+                            throw new InvalidOperationException(LastError);
+                        }
+                        if (foundIdx < 0)
+                            foundIdx = j;
+                        if (!pick.StrictRoomMatch)
+                            break;
                     }
                 }
                 if (foundIdx < 0)

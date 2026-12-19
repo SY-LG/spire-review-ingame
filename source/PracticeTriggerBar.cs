@@ -24,6 +24,8 @@ internal sealed class PracticeTriggerBar
     private bool _postRoom;
     private bool _openShop;
     private int _turn = 1;
+    private int _targetSeq;
+    private bool _cardSelection;
     private string _advisorSession = "";
     private long _advisorSerial;
     private string _reviewSource = "";
@@ -81,20 +83,12 @@ internal sealed class PracticeTriggerBar
         _root.Visible = false;
     }
 
-    public void ShowForPoint(
-        string? runPath,
-        int floor,
-        bool isCombat,
-        bool isCombatStepTab,
-        int round,
-        string pointId,
-        string session,
-        string reviewSource,
-        string reviewCategory,
-        string reviewKind,
-        string stage,
-        string label)
+    public void ShowForPoint(string? runPath, Position pos, bool isCombat, bool isCombatStepTab)
     {
+        var floor = pos.Floor;
+        var stage = pos.Stage;
+        var label = pos.ReviewLabel;
+        var reviewKind = pos.ReviewKind;
         _runPath = runPath ?? "";
         _floor = floor;
         if (string.IsNullOrEmpty(_runPath) || floor <= 0)
@@ -104,30 +98,40 @@ internal sealed class PracticeTriggerBar
         }
 
         _kind = isCombat ? "combat" : "room";
-        _turn = Math.Max(1, round);
-        _reviewSource = !string.IsNullOrEmpty(reviewSource) ? reviewSource : pointId;
-        _reviewCategory = reviewCategory ?? "";
-        (_advisorSession, _advisorSerial) = ParseSessionSerial(session, _reviewSource);
+        _turn = Math.Max(1, pos.Round);
+        _targetSeq = isCombatStepTab ? pos.CombatSequence.GetValueOrDefault() : 0;
+        _cardSelection = isCombatStepTab && pos.Kind == "CARDSELECT";
+        _reviewSource = !string.IsNullOrEmpty(pos.ReviewSource) ? pos.ReviewSource : pos.Id;
+        _reviewCategory = pos.ReviewCategory;
+        (_advisorSession, _advisorSerial) = ParseSessionSerial(pos.Session, _reviewSource);
 
-        _postRoom = !isCombat && (
+        bool isRoute = !isCombat && (
             string.Equals(reviewKind, "route", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(_reviewCategory, "route", StringComparison.OrdinalIgnoreCase));
+        if (isRoute && string.IsNullOrWhiteSpace(_reviewCategory))
+            _reviewCategory = "route";
+        // A map can follow a shop, event, chest or rest site as well as combat.
+        // Let the bridge inspect the recorded map and available checkpoints.
+        _postRoom = !isCombat && !isRoute && (
             string.Equals(_reviewCategory, "reward", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(_reviewCategory, "card", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(_reviewCategory, "card_reward", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(_reviewCategory, "route", StringComparison.OrdinalIgnoreCase) ||
-            stage.Contains("奖励", StringComparison.Ordinal) ||
-            stage.Contains("路线", StringComparison.Ordinal));
-        _openShop = !isCombat && (
+            stage.Contains("奖励", StringComparison.Ordinal));
+        _openShop = !isCombat && !isRoute && (
             string.Equals(_reviewCategory, "shop", StringComparison.OrdinalIgnoreCase) ||
             stage.Contains("商店", StringComparison.Ordinal));
         _label = !string.IsNullOrWhiteSpace(label) ? label : (isCombat ? $"第 {floor} 层 · 第 {_turn} 回合" : $"第 {floor} 层");
 
         _launchBtn.Text = isCombat
             ? (_turn > 1 ? $"从第 {_turn} 回合初重打（练习分支）" : "从本场战斗重打（练习分支）")
-            : (_postRoom ? "从战后/选路重打（练习分支）" : "从此处重打（练习分支）");
-        _exactStepBtn.Visible = isCombat && isCombatStepTab && !string.IsNullOrEmpty(_advisorSession) && _advisorSerial > 0;
+            : isRoute ? "从选路前重打（练习分支）"
+            : (_postRoom ? "从战后重打（练习分支）" : "从此处重打（练习分支）");
+        _exactStepBtn.Text = _cardSelection ? "从本次选牌开始重打" : "从此手之前重打";
+        _exactStepBtn.Visible = isCombat && isCombatStepTab && !string.IsNullOrEmpty(_advisorSession) && _advisorSerial > 0
+            && !pos.QueuedExecution && !(pos.Automatic && pos.Verb == "END_TURN")
+            && (!pos.Reconstructed || _targetSeq > 0);
 
-        var nextKey = $"{_runPath}|{floor}|{isCombat}|{isCombatStepTab}|{round}|{_reviewSource}|{_reviewCategory}|{reviewKind}|{stage}|{label}";
+        var nextKey = $"{_runPath}|{floor}|{isCombat}|{isCombatStepTab}|{_turn}|{_targetSeq}|{_reviewSource}|{_reviewCategory}|{reviewKind}|{stage}|{label}";
         bool sameNode = string.Equals(nextKey, _nodeKey, StringComparison.Ordinal);
         _nodeKey = nextKey;
 
@@ -199,12 +203,12 @@ internal sealed class PracticeTriggerBar
                 openShop: _openShop,
                 turn: _turn,
                 step: 0,
-                targetSeq: 0,
+                targetSeq: exactStep ? _targetSeq : 0,
                 advisorSession: exactStep ? _advisorSession : "",
                 advisorSerial: exactStep ? _advisorSerial : 0,
                 reviewSource: _kind == "room" ? _reviewSource : "",
                 reviewCategory: _reviewCategory,
-                label: exactStep ? $"{_label} · 此手前" : _label,
+                label: exactStep ? _label + (_cardSelection ? " · 选牌开始" : " · 此手前") : _label,
                 closeReviewOverlay: _closeOverlay,
                 onStatus: msg => _status.Text = msg);
             if (!ok)

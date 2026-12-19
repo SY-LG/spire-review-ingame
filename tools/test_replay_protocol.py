@@ -8,10 +8,16 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/bridge"))
-from room_replay import ReplayProcess, disabled_melted_slots
+from room_replay import DEATH, ReplayProcess, decode_response, disabled_melted_slots
 
 
 class ReplayProtocolTests(unittest.TestCase):
+    def test_only_an_explicit_terminal_death_is_scored(self):
+        self.assertIs(decode_response(dict(frame=None, death=True, error=None)), DEATH)
+        for data in (dict(frame=None), dict(frame=None, death=1), dict(death=True),
+                     dict(frame=None, death=True, error="aborted"), dict(frame="AQID", death=True)):
+            self.assertIsNone(decode_response(data))
+
     def test_only_certified_melted_owned_disabled_slots_are_restored(self):
         ns = SimpleNamespace
         schema = ns(RelicCol=ns(POS=0, ZONE=1, FLAGS=2, STATUS=3, RELIC_ID=4),

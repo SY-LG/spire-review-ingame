@@ -23,16 +23,20 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Relics;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Audio;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Rewards;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
+using MegaCrit.Sts2.Core.Nodes.TreasureRooms;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
@@ -47,6 +51,7 @@ internal sealed class PracticeLaunchSpec
     public string Error { get; set; } = "";
     public string Kind { get; set; } = "room";
     public string Character { get; set; } = "";
+    [JsonIgnore] public string RunPath { get; set; } = "";
     public string AdvisorSession { get; set; } = "";
     public long AdvisorSerial { get; set; }
     public string RunHash { get; set; } = "";
@@ -56,6 +61,7 @@ internal sealed class PracticeLaunchSpec
     public int Floor { get; set; }
     public int Act { get; set; }
     public bool PostRoom { get; set; }
+    public bool OpenMap { get; set; }
     public bool OpenShopInventory { get; set; }
     public string Label { get; set; } = "";
     public List<PracticeRoomStep> RoomPrefixSteps { get; set; } = new();
@@ -83,6 +89,35 @@ internal sealed class PracticeRoomStep
     public int SubUpgrade { get; set; }
     public string Alternative { get; set; } = "";
     public bool Skip { get; set; }
+
+    public PracticeCardPick? RoomCardPick()
+    {
+        if (Cards.Count > 0)
+        {
+            if (Cards.Any(c => string.IsNullOrEmpty(c.Id) || c.Upgrade < 0))
+                throw new InvalidOperationException("选牌记录缺少卡牌或强化等级。");
+            return new PracticeCardPick(Cards.Select(c => c.Id).ToArray(), Cards.Select(c => c.Upgrade).ToArray(),
+                Array.Empty<int>(), StrictRoomMatch: true);
+        }
+        if (string.IsNullOrEmpty(SubLabel))
+            return null;
+        if (SubUpgrade < 0)
+            throw new InvalidOperationException("选牌记录缺少强化等级。");
+        return new PracticeCardPick(new[] { SubLabel }, new[] { SubUpgrade }, Array.Empty<int>(), StrictRoomMatch: true);
+    }
+
+    public void VerifyTreasure(IReadOnlyList<string> offered)
+    {
+        // A recorded skip must not masquerade as an empty chest or vice versa.
+        bool matches = offered.Count switch
+        {
+            0 => !Skip && Label.Length == 0,
+            1 => (Skip && Label.Length == 0) || offered[0] == Label,
+            _ => false
+        };
+        if (!matches)
+            throw new InvalidOperationException("宝箱中的遗物与实战不一致，无法继续。");
+    }
 }
 
 internal sealed class PracticeCardSpec
@@ -109,6 +144,9 @@ internal sealed class PracticeCombatSpec
     public string AdvisorSession { get; set; } = "";
     public long AdvisorSerial { get; set; }
     public string BoundaryKind { get; set; } = "TurnStart";
+    public string AdvisorError { get; set; } = "";
+    public string ChoiceBodySha { get; set; } = "";
+    public bool ReplayBurst { get; set; }
     public List<PracticeCombatAction> PrefixActions { get; set; } = new();
 }
 
@@ -144,6 +182,33 @@ internal sealed class PracticeExpectedState
     public List<string>? Potions { get; set; }
     public List<PracticeCardSpec>? Hand { get; set; }
     public List<PracticeEnemySpec>? Enemies { get; set; }
+    public int? MapX { get; set; }
+    public int? MapY { get; set; }
+    public List<PracticeMapPoint>? MapChoices { get; set; }
+    public List<PracticeCardSpec>? Deck { get; set; }
+    public List<string>? Relics { get; set; }
+
+    public void VerifyMapChoices(IEnumerable<(int X, int Y)> travelable)
+    {
+        // Compare the actual map buttons, including boss exits and relic-granted paths.
+        if (MapChoices is not { Count: > 0 } ||
+            !travelable.Order().SequenceEqual(MapChoices.Select(p => (p.X, p.Y)).Order()))
+            throw new InvalidOperationException("当前可选择的路线与实战不一致。");
+    }
+
+    public void VerifyMapInventory(IEnumerable<(string Id, int Upgrade)> deck, IEnumerable<string> relics)
+    {
+        if (Deck == null || !deck.Order().SequenceEqual(Deck.Select(c => (c.Id, c.Upgrade)).Order()))
+            throw new InvalidOperationException("选路前的牌组或强化等级与实战不一致。");
+        if (Relics == null || !relics.Order(StringComparer.Ordinal).SequenceEqual(Relics.Order(StringComparer.Ordinal)))
+            throw new InvalidOperationException("选路前的遗物与实战不一致。");
+    }
+}
+
+internal sealed class PracticeMapPoint
+{
+    public int X { get; set; } = -1;
+    public int Y { get; set; } = -1;
 }
 
 /// <summary>
@@ -273,6 +338,7 @@ internal static class PracticeBranch
             return (false, spec?.Error is { Length: > 0 } err ? err : "无法生成回档启动清单。");
         }
 
+        spec.RunPath = runPath;
         // Re-verify launch gate after async bridge call before entering sandbox isolation.
         if (!PracticeSandbox.IsIsolated)
         {
@@ -362,7 +428,7 @@ internal static class PracticeBranch
             bool hasRoomPrefix = spec.RoomPrefixSteps.Count > 0;
             bool hasEventPrefix = spec.EventPrefixSteps.Count > 0;
             bool hasCombatPrefix = spec.Combat is { PrefixActions.Count: > 0 };
-            bool needFastForward = hasRoomPrefix || hasEventPrefix || hasCombatPrefix;
+            bool needFastForward = spec.OpenMap || hasRoomPrefix || hasEventPrefix || hasCombatPrefix;
 
             if (needFastForward)
                 BeginFastForwardUi($"正在快进复现：{spec.Label}…");
@@ -394,7 +460,7 @@ internal static class PracticeBranch
             {
                 PracticeSandbox.SetState(sessionId, PracticeState.FastForwarding);
                 if (hasRoomPrefix)
-                    await FastForwardRoomPrefixAsync(spec.RoomPrefixSteps, token);
+                    await FastForwardRoomPrefixAsync(spec.RoomPrefixSteps, token, spec.OpenMap);
                 if (hasEventPrefix)
                     await FastForwardRoomPrefixAsync(spec.EventPrefixSteps, token);
                 if (hasCombatPrefix && spec.Combat is not null)
@@ -412,6 +478,8 @@ internal static class PracticeBranch
             if (spec.ExpectedState?.InCombat == true)
                 await WaitCombatReadyForHandoffAsync(spec.Combat, token);
 
+            if (spec.OpenMap)
+                await OpenVerifiedMapAsync(spec, runState, token);
             VerifyExpectedState(spec);
 
             // Restore 1x speed & audio before serial Advisor context reconstruction, while keeping
@@ -512,7 +580,8 @@ internal static class PracticeBranch
         }
     }
 
-    private static async Task FastForwardRoomPrefixAsync(List<PracticeRoomStep> steps, CancellationToken token)
+    private static async Task FastForwardRoomPrefixAsync(List<PracticeRoomStep> steps, CancellationToken token,
+                                                         bool forMap = false)
     {
         var game = NGame.Instance ?? throw new InvalidOperationException("NGame.Instance is null");
         var tree = game.GetTree();
@@ -530,19 +599,37 @@ internal static class PracticeBranch
 
         var claimedRewards = new HashSet<Reward>();
 
+        // Some items open a follow-up prompt. A hidden prompt must not leave
+        // map practice waiting forever behind the fast-forward input blocker.
+        async Task<bool> CompletePurchaseAsync(Task<bool> purchase)
+        {
+            if (forMap)
+                await WaitForRoomAsync(() => purchase.IsCompleted, token, "商店购买尚有未完成的选择，无法恢复选路。");
+            return await purchase;
+        }
+
         foreach (var step in steps)
         {
             token.ThrowIfCancellationRequested();
-            if (!PracticeSandbox.IsIsolated)
+            if (!PracticeSandbox.OwnsCurrentRunState() || !ReferenceEquals(run.DebugOnlyGetState(), state))
                 throw new OperationCanceledException("练习沙箱已退出。");
 
             switch (step.Kind)
             {
+                case "TreasureOpen" when forMap && state.CurrentRoom is TreasureRoom:
+                    await ReplayTreasureAsync(step, token);
+                    break;
+                case "RestOption" when forMap && state.CurrentRoom is RestSiteRoom:
+                    await ReplayRestAsync(step, token);
+                    break;
+
                 case "DiscardPotion":
                     if (step.Index < 0 || step.Index >= player.PotionSlots.Count)
                         throw new InvalidOperationException($"房间快进丢弃药水槽位越界：{step.Index}。");
                     if (player.GetPotionAtSlotIndex(step.Index) is not { } pot)
                         throw new InvalidOperationException($"房间快进丢弃药水失败：槽位 {step.Index} 为空。");
+                    if (pot.Id.Entry != step.Label)
+                        throw new InvalidOperationException($"房间快进丢弃药水失败：槽位 {step.Index} 的药水与实战不一致。");
                     await PotionCmd.Discard(pot);
                     break;
 
@@ -551,14 +638,16 @@ internal static class PracticeBranch
                         throw new InvalidOperationException($"商店快进失败：当前不在商店房间（{state.CurrentRoom?.GetType().Name}）。");
                     {
                         var inv = run.MerchantSynchronizer.GetLocalInventory();
-                        var entry = inv?.AllEntries.FirstOrDefault(e => e.IsStocked && e switch
+                        var matches = inv?.AllEntries.Where(e => e.IsStocked && e switch
                         {
                             MerchantCardEntry ce => ce.CreationResult?.Card?.Id.Entry == step.Label,
                             MerchantRelicEntry re => re.Model?.Id.Entry == step.Label,
                             MerchantPotionEntry pe => pe.Model?.Id.Entry == step.Label,
                             _ => false
-                        }) ?? throw new InvalidOperationException($"商店快进未找到目标商品：{step.Label}");
-                        if (!await entry.OnTryPurchaseUnsynchronized(inv!))
+                        }).ToList();
+                        if (matches is not { Count: > 0 } || (forMap && matches.Count != 1))
+                            throw new InvalidOperationException($"商店快进未能确认目标商品：{step.Label}");
+                        if (!await CompletePurchaseAsync(matches[0].OnTryPurchaseUnsynchronized(inv!)))
                             throw new InvalidOperationException($"商店快进购买失败（可能金币或栏位不足）：{step.Label}");
                     }
                     break;
@@ -570,29 +659,23 @@ internal static class PracticeBranch
                         var inv = run.MerchantSynchronizer.GetLocalInventory();
                         var remEntry = inv?.AllEntries.OfType<MerchantCardRemovalEntry>().FirstOrDefault(e => e.IsStocked)
                             ?? throw new InvalidOperationException("商店快进未找到删牌服务项。");
-                        var pick = new PracticeCardPick(
-                            string.IsNullOrEmpty(step.SubLabel) ? Array.Empty<string>() : new[] { step.SubLabel },
-                            new[] { step.SubUpgrade },
-                            Array.Empty<int>());
-                        var selector = new PracticeCardSelector(cardPicks: new[] { pick });
+                        var selector = RoomCardSelector(step)
+                            ?? throw new InvalidOperationException("商店删牌缺少选牌记录。");
                         using (run.CardSelectorStack.UseLocalSelector(selector))
                         {
-                            if (!await remEntry.OnTryPurchaseUnsynchronized(inv!))
-                                throw new InvalidOperationException($"商店快进删牌失败：{step.SubLabel}");
+                            if (!await CompletePurchaseAsync(remEntry.OnTryPurchaseUnsynchronized(inv!)) ||
+                                selector.RemainingCardPicks != 0 || selector.LastError != null)
+                                throw new InvalidOperationException(selector.LastError ?? $"商店快进删牌失败：{step.SubLabel}");
                         }
                     }
                     break;
 
                 case "EventChoose":
                     {
-                        var sw = Stopwatch.StartNew();
-                        while (PracticeSandbox.IsIsolated &&
-                               (state.CurrentRoom is not EventRoom er || er.LocalMutableEvent?.CurrentOptions is not { Count: > 0 }) &&
-                               sw.ElapsedMilliseconds < 10000)
-                        {
-                            token.ThrowIfCancellationRequested();
-                            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
-                        }
+                        await WaitForRoomAsync(() => state.CurrentRoom is EventRoom er &&
+                            er.LocalMutableEvent?.CurrentOptions is { Count: > 0 } &&
+                            (!forMap || NOverlayStack.Instance?.Peek() is not NRewardsScreen),
+                            token, $"事件快进等待选项超时：{step.Label}");
                         if (state.CurrentRoom is not EventRoom evRoom || evRoom.LocalMutableEvent is not { CurrentOptions: { Count: > 0 } opts })
                             throw new TimeoutException($"事件快进等待选项超时：{step.Label}");
 
@@ -601,39 +684,45 @@ internal static class PracticeBranch
                         {
                             if (MatchesEventOption(opts[i], step.Label))
                             {
+                                if (forMap && idx >= 0)
+                                    throw new InvalidOperationException($"事件选项不唯一：{step.Label}");
                                 idx = i;
-                                break;
+                                if (!forMap)
+                                    break;
                             }
                         }
-                        if (idx < 0 && step.Index >= 0 && step.Index < opts.Count)
+                        if (!forMap && idx < 0 && step.Index >= 0 && step.Index < opts.Count)
                             idx = step.Index;
-                        if (idx < 0)
+                        if (idx < 0 || (forMap && (opts[idx].IsLocked || opts[idx].IsProceed)))
                             throw new InvalidOperationException($"事件快进未匹配到选项：{step.Label}");
 
                         var prevFirstKey = opts[0].TextKey;
+                        var selector = RoomCardSelector(step);
+                        using var selection = selector == null ? null : run.CardSelectorStack.UseLocalSelector(selector);
                         run.EventSynchronizer.ChooseLocalOption(idx);
                         var swNext = Stopwatch.StartNew();
                         while (PracticeSandbox.IsIsolated &&
                                state.CurrentRoom is EventRoom er2 &&
                                er2.LocalMutableEvent?.CurrentOptions is { Count: > 0 } o2 &&
                                o2[0].TextKey == prevFirstKey &&
+                               NOverlayStack.Instance?.Peek() is not NRewardsScreen &&
                                swNext.ElapsedMilliseconds < 5000)
                         {
                             token.ThrowIfCancellationRequested();
                             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
                         }
+                        if (selector != null)
+                            await WaitForRoomAsync(() => selector.RemainingCardPicks == 0, token, "等待事件选牌超时。");
+                        if (selector?.LastError != null)
+                            throw new InvalidOperationException(selector.LastError);
                     }
                     break;
 
                 case "RewardClaim":
                 case "OpenCardReward":
                     {
-                        var sw = Stopwatch.StartNew();
-                        while (PracticeSandbox.IsIsolated && NOverlayStack.Instance?.Peek() is not NRewardsScreen && sw.ElapsedMilliseconds < 10000)
-                        {
-                            token.ThrowIfCancellationRequested();
-                            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
-                        }
+                        await WaitForRoomAsync(() => NOverlayStack.Instance?.Peek() is NRewardsScreen,
+                            token, "奖励界面未就绪，无法快进领取奖励。");
                         if (NOverlayStack.Instance?.Peek() is not NRewardsScreen rw ||
                             RewardsSetField?.GetValue(rw) is not RewardsSet rSet)
                             throw new TimeoutException("奖励界面未就绪，无法快进领取奖励。");
@@ -642,13 +731,28 @@ internal static class PracticeBranch
                             ?? throw new InvalidOperationException($"奖励快进未找到目标奖励：{step.Label}（{step.RewardId}）");
 
                         var rewardBtn = FindRewardButton(rw, target);
+                        Task SelectReward() => rewardBtn is not null &&
+                            RewardButtonGetRewardMethod?.Invoke(rewardBtn, null) is Task task
+                            ? task : run.RewardsSetSynchronizer.SelectLocalReward(target);
+                        async Task ClaimRewardAsync()
+                        {
+                            var task = SelectReward();
+                            if (forMap)
+                                await WaitForRoomAsync(() => task.IsCompleted, token, "奖励还有未完成的选择，无法恢复选路。");
+                            await task;
+                            claimedRewards.Add(target);
+                        }
+                        if (forMap)
+                        {
+                            if (step.Kind != "RewardClaim" || rewardBtn is null)
+                                throw new InvalidOperationException("无法确认选路前的奖励操作。");
+                            await WaitForRoomAsync(() => NOverlayStack.Instance?.Peek() == rw && rewardBtn.IsEnabled,
+                                token, "等待奖励可领取超时。");
+                        }
 
                         if (step.Kind == "OpenCardReward")
                         {
-                            if (rewardBtn is not null && RewardButtonGetRewardMethod?.Invoke(rewardBtn, null) is Task openTask)
-                                _ = openTask;
-                            else
-                                _ = run.RewardsSetSynchronizer.SelectLocalReward(target);
+                            _ = SelectReward();
                             for (int f = 0; f < 4; f++)
                                 await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
                         }
@@ -667,28 +771,24 @@ internal static class PracticeBranch
                             {
                                 using (run.CardSelectorStack.PushSelector(player, selector))
                                 {
-                                    if (rewardBtn is not null && RewardButtonGetRewardMethod?.Invoke(rewardBtn, null) is Task btnTask)
-                                        await btnTask;
-                                    else
-                                        await run.RewardsSetSynchronizer.SelectLocalReward(target);
+                                    await ClaimRewardAsync();
                                 }
                             }
                             finally
                             {
                                 PracticeCardSelector.SetBypassCardRewardScreen(false);
                             }
-                            claimedRewards.Add(target);
+                            if (forMap && (selector.RemainingRewardPicks != 0 || selector.LastError != null))
+                                throw new InvalidOperationException(selector.LastError ?? "未能复现选路前的卡牌奖励。");
                         }
                         else
                         {
-                            if (rewardBtn is not null && RewardButtonGetRewardMethod?.Invoke(rewardBtn, null) is Task btnTask)
-                                await btnTask;
-                            else
-                                await run.RewardsSetSynchronizer.SelectLocalReward(target);
-                            claimedRewards.Add(target);
+                            await ClaimRewardAsync();
                         }
                     }
                     break;
+                default:
+                    throw new InvalidOperationException($"当前房间不能执行练习快进操作：{step.Kind}。");
             }
 
             for (int f = 0; f < 3; f++)
@@ -697,6 +797,160 @@ internal static class PracticeBranch
                 await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
             }
         }
+    }
+
+    private static PracticeCardSelector? RoomCardSelector(PracticeRoomStep step)
+    {
+        return step.RoomCardPick() is { } pick ? new PracticeCardSelector(cardPicks: new[] { pick }) : null;
+    }
+
+    // All callbacks are on the game thread. Never continue to operate a room after
+    // isolation has been released, including on the frame a wait completes.
+    private static async Task WaitForRoomAsync(Func<bool> ready, CancellationToken token, string error)
+    {
+        var tree = NGame.Instance?.GetTree() ?? throw new InvalidOperationException("练习界面未就绪。");
+        var timer = Stopwatch.StartNew();
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!PracticeSandbox.IsIsolated || !PracticeSandbox.OwnsCurrentRunState())
+                throw new OperationCanceledException("练习会话已结束。");
+            if (ready())
+                return;
+            if (timer.ElapsedMilliseconds >= 12000)
+                throw new TimeoutException(error);
+            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        }
+    }
+
+    private static async Task ReplayRestAsync(PracticeRoomStep step, CancellationToken token)
+    {
+        var run = RunManager.Instance;
+        var room = NRun.Instance?.RestSiteRoom ?? throw new InvalidOperationException("火堆界面未就绪。");
+        var sync = run.RestSiteSynchronizer;
+        var options = sync.GetLocalOptions();
+        var matches = Enumerable.Range(0, options.Count)
+            .Where(i => options[i].IsEnabled && options[i].OptionId == step.Label).ToArray();
+        if (matches.Length != 1)
+            throw new InvalidOperationException($"无法确认火堆选项：{step.Label}。");
+        var option = options[matches[0]];
+        var selector = RoomCardSelector(step);
+        if (option.OptionId == "SMITH" && selector == null)
+            throw new InvalidOperationException("火堆升级缺少实际选牌记录。");
+        using (selector == null ? null : run.CardSelectorStack.UseLocalSelector(selector))
+        {
+            var action = sync.ChooseLocalOption(matches[0]);
+            await WaitForRoomAsync(() => action.IsCompleted, token, "火堆操作未完成，无法恢复选路前状态。");
+            if (!await action || selector is { RemainingCardPicks: > 0 } || selector?.LastError != null)
+                throw new InvalidOperationException(selector?.LastError ?? "火堆操作未按实战完成。");
+        }
+        room.AfterSelectingOption(option);
+    }
+
+    private static IEnumerable<T> RoomControls<T>(Node node) where T : Control
+    {
+        if (node is T control)
+            yield return control;
+        foreach (var child in node.GetChildren())
+            foreach (var found in RoomControls<T>(child))
+                yield return found;
+    }
+
+    private static async Task ReplayTreasureAsync(PracticeRoomStep step, CancellationToken token)
+    {
+        var room = NRun.Instance?.TreasureRoom ?? throw new InvalidOperationException("宝箱界面未就绪。");
+        var chest = RoomControls<NTreasureButton>(room).SingleOrDefault() ?? throw new InvalidOperationException("没有找到宝箱。");
+        var sync = RunManager.Instance.TreasureRoomRelicSynchronizer;
+        var relics = sync.CurrentRelics?.Select(r => r.Id.Entry).ToArray() ?? Array.Empty<string>();
+        step.VerifyTreasure(relics);
+
+        // Native chest opening grants gold and extra rewards, and starts the
+        // game's relic award listener. Do not add a relic or modify gold here.
+        await WaitForRoomAsync(() => chest.IsEnabled && chest.IsVisibleInTree(), token, "等待宝箱可用超时。");
+        chest.ForceClick();
+        if (relics.Length == 1)
+        {
+            await WaitForRoomAsync(() => room.ProceedButton.IsSkip && room.ProceedButton.IsEnabled,
+                token, "等待宝箱遗物可选超时。");
+            if (step.Skip)
+            {
+                room.ProceedButton.ForceClick();
+                return;
+            }
+            sync.PickRelicLocally(0);
+        }
+        // The game also completes empty chests through the normal UI animation.
+        await WaitForRoomAsync(() => !room.ProceedButton.IsSkip && room.ProceedButton.IsEnabled,
+            token, "宝箱结算未完成，无法继续。");
+    }
+
+    private static bool MapReady() =>
+        NMapScreen.Instance is { IsOpen: true, IsTravelEnabled: true, IsTraveling: false };
+
+    private static async Task OpenVerifiedMapAsync(PracticeLaunchSpec spec, RunState state, CancellationToken token)
+    {
+        var expected = spec.ExpectedState;
+        if (spec.Kind != "room" || spec.OpenShopInventory || expected is not { InCombat: false, MapX: not null,
+                MapY: not null, MapChoices.Count: > 0, Hp: >= 0, MaxHp: > 0, Gold: >= 0,
+                Deck: not null, Relics: not null, Potions: not null })
+            throw new InvalidOperationException("选路前缺少地图或资源记录。");
+        await WaitForRoomAsync(() => !RunManager.Instance.IsChangingRooms, token, "目标房间加载超时。");
+        if (state.CurrentActIndex != spec.Act || state.TotalFloor != spec.Floor ||
+            state.CurrentMapCoord is not { } current || current.col != expected.MapX || current.row != expected.MapY)
+            throw new InvalidOperationException("本层所在地图位置与实战不一致。");
+
+        // An event reward is a nonterminal overlay. A combat reward screen may
+        // stay under the map, exactly as when the player presses Proceed.
+        if (state.CurrentRoom is CombatRoom)
+            await WaitForRoomAsync(() => MapReady() || NOverlayStack.Instance?.Peek() is NRewardsScreen,
+                token, "战后奖励界面未就绪，无法恢复选路前状态。");
+        if (!MapReady() && NOverlayStack.Instance?.Peek() is NRewardsScreen rewards)
+        {
+            var proceed = RoomControls<NProceedButton>(rewards).FirstOrDefault()
+                ?? throw new InvalidOperationException("未找到奖励界面的继续按钮。");
+            await WaitForRoomAsync(() => MapReady() || NOverlayStack.Instance?.Peek() != rewards ||
+                proceed.IsEnabled, token, "奖励领取尚未完成。");
+            if (!MapReady() && NOverlayStack.Instance?.Peek() == rewards)
+                proceed.ForceClick();
+            await WaitForRoomAsync(() => MapReady() || NOverlayStack.Instance?.Peek() != rewards,
+                token, "无法从奖励界面返回到选路前。");
+        }
+        if (!MapReady())
+        {
+            switch (state.CurrentRoom)
+            {
+                case MerchantRoom when NRun.Instance?.MerchantRoom is { } merchant:
+                    if (merchant.Inventory.IsOpen)
+                        merchant.Inventory.Close();
+                    await WaitForRoomAsync(() => !merchant.Inventory.IsOpen && merchant.ProceedButton.IsEnabled,
+                        token, "商店操作尚未完成。");
+                    merchant.ProceedButton.ForceClick();
+                    break;
+                case RestSiteRoom when NRun.Instance?.RestSiteRoom is { } rest:
+                    await WaitForRoomAsync(() => rest.ProceedButton.IsEnabled, token, "火堆操作尚未完成。");
+                    rest.ProceedButton.ForceClick();
+                    break;
+                case TreasureRoom when NRun.Instance?.TreasureRoom is { } treasure:
+                    await WaitForRoomAsync(() => MapReady() ||
+                        (treasure.ProceedButton.IsEnabled && !treasure.ProceedButton.IsSkip), token, "宝箱尚未结算。");
+                    if (!MapReady())
+                        treasure.ProceedButton.ForceClick();
+                    break;
+                case EventRoom ev:
+                    await WaitForRoomAsync(() => MapReady() || ev.IsPreFinished ||
+                        ev.LocalMutableEvent is { IsFinished: true } ||
+                        ev.LocalMutableEvent?.CurrentOptions is { Count: 1 } o && o[0].IsProceed && !o[0].IsLocked,
+                        token, "事件没有到达可离开的状态。");
+                    if (!MapReady())
+                        await NEventRoom.Proceed();
+                    break;
+            }
+        }
+        await WaitForRoomAsync(MapReady, token, "未能打开可选路的地图。");
+        if (state.CurrentMapCoord != current || state.CurrentMapPoint == null)
+            throw new InvalidOperationException("打开地图后所在位置与实战不一致。");
+        expected.VerifyMapChoices(RoomControls<NMapPoint>(NMapScreen.Instance!)
+            .Where(p => p.State == MapPointState.Travelable).Select(p => (p.Point.coord.col, p.Point.coord.row)));
     }
 
     private static bool MatchesEventOption(MegaCrit.Sts2.Core.Events.EventOption opt, string label)
@@ -1131,6 +1385,9 @@ internal static class PracticeBranch
             throw new InvalidOperationException($"局面核验失败：金币不一致（预期 {exp.Gold.Value}，实际 {player.Gold}）。");
         if (exp.RelicCount.HasValue && exp.RelicCount.Value >= 0 && player.Relics.Count != exp.RelicCount.Value)
             throw new InvalidOperationException($"局面核验失败：遗物数量不一致（预期 {exp.RelicCount.Value}，实际 {player.Relics.Count}）。");
+        if (spec.OpenMap)
+            exp.VerifyMapInventory(PileType.Deck.GetPile(player).Cards.Select(c => (c.Id.Entry, c.CurrentUpgradeLevel)),
+                                   player.Relics.Select(r => r.Id.Entry));
         if (exp.DeckCount.HasValue && exp.DeckCount.Value >= 0)
         {
             var actualDeck = PileType.Deck.GetPile(player).Cards.Count;

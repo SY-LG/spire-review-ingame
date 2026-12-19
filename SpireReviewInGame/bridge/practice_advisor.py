@@ -132,6 +132,7 @@ def extract_floor_prefix(
     *,
     advisor_dir: Path | None = None,
     advisor_mod: Path | None = None,
+    burst: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Extract the strict current-TOTAL_FLOOR effective non-peek prefix before target_serial.
 
@@ -165,7 +166,7 @@ def extract_floor_prefix(
     vocab = backend.vocab()
     logs = review.picked_actions(adv_dir, [folder])
     raw_by_serial = {ser: path.read_bytes() for path, ser, _, _ in entries}
-    expected_non_auto_serials = {ser for _, ser, auto, _ in entries if not auto and ser <= target_serial}
+    expected_non_auto_serials = {ser for _, ser, _, auto in entries if not auto and ser <= target_serial}
 
     # First pass: collect decoded stream up to target_serial and verify target frame itself.
     stream: list[dict[str, Any]] = []
@@ -200,7 +201,10 @@ def extract_floor_prefix(
 
     if target_row is None:
         return None, f"录制会话 {advisor_session} 中找不到目标帧 #{target_serial}（或该帧解码失败）。"
-    if target_row["automatic"]:
+    # The preceding auto peek can anchor a later, unobserved decision only
+    # when the caller will verify the entire burst against the replay host.
+    if target_row["automatic"] and not (
+            burst and target_row["n_actions"] == 1 and target_row["kind"] in ("COMBAT", "CARD_SELECT")):
         return None, f"目标帧 #{target_serial} 为自动跳过帧（-auto），不能作为实时推理交接起点。"
     if target_row["floor"] != floor:
         return None, f"目标帧 #{target_serial} 楼层不匹配（帧为第 {target_row['floor']} 层，预期第 {floor} 层）。"
@@ -328,6 +332,7 @@ def extract_floor_prefix(
         "floor": floor,
         "targetSerial": target_serial,
         "targetKind": target_row["kind"],
+        "targetAutomatic": target_row["automatic"],
         "vocabHash": frame_vocab_hash,
         "catalogHash": frame_catalog_hash,
         "prefix": prefix,
@@ -351,6 +356,9 @@ def rebuild_advisor_context(
     advisor_session: str = "",
     floor: int = 0,
     target_serial: int = 0,
+    run_path: Path | None = None,
+    target_seq: int = 0,
+    attempt_id: str = "",
     zero_prefix: bool = False,
     timeout_sec: float = 30.0,
     advisor_dir: Path | None = None,
@@ -368,6 +376,9 @@ def rebuild_advisor_context(
 
     expected_char = _norm_char(character)
     prefix_items: list[dict[str, Any]] = []
+    target_body_sha = ""
+    if (target_seq or attempt_id) and (zero_prefix or target_seq <= 0 or not attempt_id or not run_path):
+        return {"ok": False, "error": "缺少连续操作的对局或动作信息，无法恢复推理。"}
     frame_vocab_hash: int | None = None
     frame_catalog_hash: int | None = None
 
@@ -378,6 +389,7 @@ def rebuild_advisor_context(
             target_serial,
             advisor_dir=advisor_dir,
             advisor_mod=advisor_mod,
+            burst=bool(target_seq),
         )
         if err or extracted is None:
             return {"ok": False, "error": err or "前缀提取失败。"}
@@ -460,6 +472,24 @@ def rebuild_advisor_context(
                     "error": f"目录哈希不一致（帧=0x{frame_catalog_hash:08X}，服务=0x{srv_catalog:08X}），已关闭本次实时推理。",
                 }
 
+            if target_seq:
+                # The original scan is immediately BEFORE the whole group. Add
+                # only its proven actions before the requested one, exactly once.
+                from practice_burst import verified_prefix
+                try:
+                    tail, target_body_sha = verified_prefix(
+                        run_path, floor, advisor_session, target_serial, target_seq, attempt_id, int(reset_flags)
+                    )
+                except (OSError, RuntimeError, TypeError, ValueError, IndexError, KeyError) as exc:
+                    return {"ok": False, "error": f"无法核实连续操作的推理历史：{exc}"}
+                # The first real input after a verified auto peek has no
+                # additional prefix. Its replayed body must still be checked.
+                if not target_body_sha or (not tail and not extracted.get("targetAutomatic")):
+                    return {"ok": False, "error": "缺少连续操作的推理画面。"}
+                if any(parse_obs_hashes(item["raw"]) != (frame_vocab_hash, frame_catalog_hash) for item in tail):
+                    return {"ok": False, "error": "补算画面与录制使用的词表或目录不一致。"}
+                prefix_items = prefix_items + tail
+
             # 2. reset isolated practiceGame slot
             slot_touched = True
             reset_resp = cli.call({"op": "reset", "id": req_id, "game": practice_game})
@@ -537,6 +567,7 @@ def rebuild_advisor_context(
                 "practiceGame": practice_game,
                 "liveEpisode": live_episode,
                 "prefixCount": len(prefix_items),
+                "targetBodySha": target_body_sha,
                 "lastAction": prev_action,
                 "lastStepId": prev_step_id if prev_step_id is not None else 0,
                 "modelFile": model_file,

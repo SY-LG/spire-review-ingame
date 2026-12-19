@@ -29,8 +29,8 @@ def report():
     ]
     choice = dict(end, id="s:3/result/choice", review_source="s:3", stage="升级了打击",
                   review_kind="choice", review_before=.75, comparison="stable", choice_results=choices)
-    return dict(decisions=[start, end], model=["test"], points=[choice], run_drops=[],
-                combat_drops=[], battles=[], warnings=[], saved_at="earlier")
+    return dict(decisions=[start, end], model=["test"], points=[choice],
+                battles=[], warnings=[], saved_at="earlier")
 
 
 class ExactComparisonTests(unittest.TestCase):
@@ -143,14 +143,26 @@ class IndependentTests(unittest.TestCase):
         self.assertFalse(validate_report(self.data))
         self.assertEqual(choice_ranking(self.data), [])
 
-    def test_drop_and_ranking_recomputed(self):
-        self.data["decisions"][1]["pwin"] = .5
-        self.data["decisions"][0]["combat"] = True
-        self.data["decisions"][0]["won"] = 0
-        self.data["decisions"][1]["won"] = 1
-        self.assertTrue(validate_report(self.data))
-        self.data["combat_drops"] = [dict(id="s:3", after="s:4", before=.75, value=.5, loss=.25)]
+    def test_ordinary_combat_transition(self):
+        self.data["decisions"].extend([
+            dict(id="s:5", session="s", serial=5, floor=13, combat=True, pwin=.75,
+                 action_after_pwin=.50, top=[], model="test"),
+            dict(id="s:6", session="s", serial=6, floor=13, combat=True, pwin=.50,
+                 top=[], model="test"),
+        ])
         self.assertFalse(validate_report(self.data))
+        self.assertEqual(choice_ranking(self.data), [(self.point["id"], .25)])
+
+    def test_reconstructed_step_requires_the_correct_anchor_and_sequence(self):
+        first = dict(id="s:8", session="s", serial=8, floor=8, combat=True, combat_seq=3,
+                     pwin=.75, top=[], model="test")
+        extra = dict(first, id="s:8/action/4", combat_seq=4, reconstructed=True, pwin=.7)
+        self.data["decisions"].extend([first, extra])
+        self.assertEqual(validate_report(self.data), [])
+        extra["id"] = "s:8/action/3"
+        self.assertTrue(validate_report(self.data))
+        extra.update(id="s:8/action/5", combat_seq=5)
+        self.assertTrue(validate_report(self.data))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 import review
 
 
-FORMAT = 13
+FORMAT = 17
 
 
 def path_for(run):
@@ -30,7 +30,7 @@ def load(path):
         return None
     if (not isinstance(data, dict) or data.get("cache_format") != FORMAT
             or not isinstance(data.get("saved_at"), str)
-            or not all(isinstance(data.get(key), list) for key in ("points", "decisions", "combat_drops", "model", "warnings"))
+            or not all(isinstance(data.get(key), list) for key in ("points", "decisions", "model", "warnings"))
             or not has_model_estimates(data)):
         return None
     return {**data, "from_cache": True}
