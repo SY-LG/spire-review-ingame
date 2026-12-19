@@ -46,6 +46,9 @@ internal sealed class PracticeLaunchSpec
     public bool Ok { get; set; }
     public string Error { get; set; } = "";
     public string Kind { get; set; } = "room";
+    public string Character { get; set; } = "";
+    public string AdvisorSession { get; set; } = "";
+    public long AdvisorSerial { get; set; }
     public string RunHash { get; set; } = "";
     public string CheckpointPath { get; set; } = "";
     public string CheckpointHash { get; set; } = "";
@@ -158,8 +161,13 @@ internal static class PracticeBranch
     private static PracticeLaunchSpec? _lastSpec;
     private static Action? _closeOverlay;
     private static CanvasLayer? _hudBanner;
+    private static Label? _hudBannerInfoLabel;
+    private static int _hudBannerFloor;
+    private static string _hudBannerLabel = "";
     private static CanvasLayer? _ffOverlay;
+    private static Label? _ffOverlayLabel;
     private static CanvasLayer? _errorDialog;
+    private static volatile bool _isLaunching;
     private static bool _isFastForwarding;
     private static double _savedTimeScale = 1.0;
     private static bool _savedBusMuted;
@@ -167,6 +175,7 @@ internal static class PracticeBranch
     private static bool _exitingHookWired;
 
     public static bool IsFastForwarding => _isFastForwarding;
+    public static bool IsLaunching => _isLaunching;
 
     public static void EnsureWired()
     {
@@ -174,7 +183,21 @@ internal static class PracticeBranch
             return;
         _exitingHookWired = true;
         PracticeSandbox.Exited += OnSandboxExited;
+        PracticeAdvisorController.Initialize();
+        PracticeAdvisorController.StatusChanged += OnAdvisorStatusChanged;
     }
+
+    private static void OnAdvisorStatusChanged(string status)
+    {
+        Callable.From(() =>
+        {
+            if (_hudBannerInfoLabel is not null && GodotObject.IsInstanceValid(_hudBannerInfoLabel))
+                _hudBannerInfoLabel.Text = FormatBannerText(_hudBannerFloor, _hudBannerLabel, status);
+        }).CallDeferred();
+    }
+
+    private static string FormatBannerText(int floor, string label, string advisorStatus) =>
+        $"练习分支 · 第 {floor} 层（{label}）· {advisorStatus} · 独立临时存档";
 
     private static void OnSandboxExited(string reason)
     {
@@ -221,6 +244,7 @@ internal static class PracticeBranch
         Action<string>? onStatus = null)
     {
         EnsureWired();
+        PracticeAdvisorController.ConfigureBridge(pythonPath, bridgePath);
         if (!PracticeSandbox.TryBeginPrepare(out var sessionId, out var token, out var gateError))
             return (false, gateError);
 
@@ -279,6 +303,7 @@ internal static class PracticeBranch
     {
         if (!PracticeSandbox.IsIsolated)
             return;
+        PracticeAdvisorController.ResetAndFreeze("exit_to_main_menu");
         try
         {
             var game = NGame.Instance;
@@ -308,6 +333,7 @@ internal static class PracticeBranch
         }
 
         bool isolationAcquired = false;
+        _isLaunching = true;
         try
         {
             var rawBytes = await File.ReadAllBytesAsync(spec.CheckpointPath, token);
@@ -387,9 +413,16 @@ internal static class PracticeBranch
                 await WaitCombatReadyForHandoffAsync(spec.Combat, token);
 
             VerifyExpectedState(spec);
+
+            // Restore 1x speed & audio before serial Advisor context reconstruction, while keeping
+            // the input-blocker overlay active so player actions cannot race with T0 handoff.
+            RestoreFastForwardSpeedAndAudio();
+            ShowBlockerOverlay("正在恢复 Advisor 推理上下文（请勿操作）…");
+            await PracticeAdvisorController.RebuildAndArmAsync(sessionId, spec, token);
+
             PracticeSandbox.SetState(sessionId, PracticeState.Playing);
             EndFastForwardUi();
-            ShowHudBanner(spec.Floor, spec.Label);
+            ShowHudBanner(spec.Floor, spec.Label, PracticeAdvisorController.StatusText);
             return (true, "");
         }
         catch (Exception ex)
@@ -404,12 +437,17 @@ internal static class PracticeBranch
             await AbortAndReturnToMenuAsync(sessionId, "error:" + ex.Message);
             return (false, ex.Message);
         }
+        finally
+        {
+            _isLaunching = false;
+        }
     }
 
     private static async Task AbortAndReturnToMenuAsync(string sessionId, string reason)
     {
         if (!PracticeSandbox.IsCurrentSession(sessionId))
             return;
+        PracticeAdvisorController.ResetAndFreeze("abort_practice");
         try
         {
             var game = NGame.Instance;
@@ -1344,9 +1382,57 @@ internal static class PracticeBranch
         panel.AddChild(lbl);
         center.AddChild(panel);
         _ffOverlay = layer;
+        _ffOverlayLabel = lbl;
     }
 
-    private static void EndFastForwardUi()
+    private static void ShowBlockerOverlay(string message)
+    {
+        if (_ffOverlay is not null && GodotObject.IsInstanceValid(_ffOverlay) &&
+            _ffOverlayLabel is not null && GodotObject.IsInstanceValid(_ffOverlayLabel))
+        {
+            _ffOverlayLabel.Text = message;
+            return;
+        }
+        var host = NGame.Instance;
+        if (host is null || !GodotObject.IsInstanceValid(host)) return;
+
+        var layer = new CanvasLayer { Layer = 120 };
+        host.AddChild(layer);
+
+        var blocker = new ColorRect
+        {
+            Color = new Color(0.02f, 0.04f, 0.07f, 0.42f),
+            MouseFilter = Control.MouseFilterEnum.Stop,
+        };
+        blocker.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
+        layer.AddChild(blocker);
+
+        var center = new CenterContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        center.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
+        layer.AddChild(center);
+
+        var panel = new PanelContainer();
+        var style = new StyleBoxFlat
+        {
+            BgColor = new Color(0.07f, 0.10f, 0.14f, 0.94f),
+            BorderColor = new Color(0.86f, 0.72f, 0.40f, 0.9f),
+            CornerRadiusTopLeft = 8, CornerRadiusTopRight = 8,
+            CornerRadiusBottomLeft = 8, CornerRadiusBottomRight = 8,
+            ContentMarginLeft = 24, ContentMarginRight = 24,
+            ContentMarginTop = 14, ContentMarginBottom = 14,
+        };
+        style.SetBorderWidthAll(1);
+        panel.AddThemeStyleboxOverride("panel", style);
+        var lbl = new Label { Text = message };
+        lbl.AddThemeFontSizeOverride("font_size", 18);
+        lbl.AddThemeColorOverride("font_color", new Color(0.95f, 0.85f, 0.56f));
+        panel.AddChild(lbl);
+        center.AddChild(panel);
+        _ffOverlay = layer;
+        _ffOverlayLabel = lbl;
+    }
+
+    private static void RestoreFastForwardSpeedAndAudio()
     {
         if (_isFastForwarding)
         {
@@ -1358,11 +1444,20 @@ internal static class PracticeBranch
             AudioServer.SetBusMute(0, _savedBusMuted);
             _audioMutedByUs = false;
         }
+    }
+
+    private static void EndFastForwardUi()
+    {
+        RestoreFastForwardSpeedAndAudio();
+        _ffOverlayLabel = null;
         RemoveLayer(ref _ffOverlay);
     }
 
-    private static void ShowHudBanner(int floor, string label)
+    private static void ShowHudBanner(int floor, string label, string advisorStatus)
     {
+        _hudBannerInfoLabel = null;
+        _hudBannerFloor = floor;
+        _hudBannerLabel = label;
         RemoveLayer(ref _hudBanner);
         var host = NGame.Instance;
         if (host is null || !GodotObject.IsInstanceValid(host)) return;
@@ -1395,10 +1490,11 @@ internal static class PracticeBranch
         row.AddThemeConstantOverride("separation", 10);
         panel.AddChild(row);
 
-        var info = new Label { Text = $"练习分支 · 第 {floor} 层（{label}）· Advisor 推理已关闭 · 独立临时存档" };
+        var info = new Label { Text = FormatBannerText(floor, label, advisorStatus) };
         info.AddThemeFontSizeOverride("font_size", 14);
         info.AddThemeColorOverride("font_color", new Color(0.95f, 0.85f, 0.56f));
         row.AddChild(info);
+        _hudBannerInfoLabel = info;
 
         var retryBtn = new Button { Text = "重新练习" };
         retryBtn.AddThemeFontSizeOverride("font_size", 13);

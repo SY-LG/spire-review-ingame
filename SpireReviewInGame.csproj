@@ -19,6 +19,7 @@
     <Compile Include="source/RelicEvidence.cs" />
     <Compile Include="source/PracticeSaveStore.cs" />
     <Compile Include="source/PracticeSandbox.cs" />
+    <Compile Include="source/PracticeAdvisorController.cs" />
     <Compile Include="source/PracticeCardSelector.cs" />
     <Compile Include="source/PracticeBranch.cs" />
     <Compile Include="source/PracticeTriggerBar.cs" />
