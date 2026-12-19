@@ -55,14 +55,14 @@ internal sealed class ReplayCheckpointRecorder : IDisposable
 
     private static void AfterWrite(string __0, byte[] __1)
     {
-        if (IsRunSave(__0))
+        if (!PracticeSandbox.IsIsolated && IsRunSave(__0))
             Volatile.Read(ref _active)?.Enqueue(__1);
     }
 
     private static void AfterWriteAsync(string __0, byte[] __1, Task __result)
     {
         var recorder = Volatile.Read(ref _active);
-        if (recorder is null || !IsRunSave(__0))
+        if (recorder is null || PracticeSandbox.IsIsolated || !IsRunSave(__0))
             return;
         if (__result.IsCompletedSuccessfully)
         {

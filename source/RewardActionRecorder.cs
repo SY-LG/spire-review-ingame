@@ -96,7 +96,7 @@ internal sealed class RewardActionRecorder : IDisposable
     private static void FramePrefix(Request __0)
     {
         var recorder = Volatile.Read(ref _active);
-        if (recorder is null || __0.Frame.Length < 144 || (string?)__0.Header["op"] != "infer") return;
+        if (recorder is null || PracticeSandbox.IsIsolated || __0.Frame.Length < 144 || (string?)__0.Header["op"] != "infer") return;
         recorder._session = (string?)__0.Header["game"] ?? "";
         recorder._serial = __0.Serial;
         // OBS v1: globals begin at byte 64, IN_COMBAT is global 19.
@@ -137,7 +137,7 @@ internal sealed class RewardActionRecorder : IDisposable
 
     private void Begin(Reward reward)
     {
-        if (reward is null)
+        if (reward is null || PracticeSandbox.IsIsolated)
             return;
         var run = reward.Player?.RunState;
         var manager = RunManager.Instance;

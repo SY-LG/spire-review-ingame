@@ -17,6 +17,12 @@
     <Compile Include="source/CombatActionRecorder.cs" />
     <Compile Include="source/CombatReviewPanel.cs" />
     <Compile Include="source/RelicEvidence.cs" />
+    <Compile Include="source/PracticeSaveStore.cs" />
+    <Compile Include="source/PracticeSandbox.cs" />
+    <Compile Include="source/PracticeAdvisorController.cs" />
+    <Compile Include="source/PracticeCardSelector.cs" />
+    <Compile Include="source/PracticeBranch.cs" />
+    <Compile Include="source/PracticeTriggerBar.cs" />
     <Reference Include="SpireAdvisor" HintPath="$(GameDir)/mods/SpireAdvisor/SpireAdvisor.dll" Private="false" />
     <Reference Include="sts2" HintPath="$(GameData)/sts2.dll" Private="false" />
     <Reference Include="GodotSharp" HintPath="$(GameData)/GodotSharp.dll" Private="false" />

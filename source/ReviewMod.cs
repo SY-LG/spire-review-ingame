@@ -70,6 +70,15 @@ public static class Entry
             {
                 GD.PushWarning("[SpireReview] 战斗动作录制启动失败：" + error.Message);
             }
+            PracticeSandbox.Install();
+            try
+            {
+                PracticeCardSelector.InstallCardRewardBypassPatch();
+            }
+            catch (Exception error)
+            {
+                GD.PushWarning("[SpireReview] 卡牌奖励快进补丁安装失败：" + error.Message);
+            }
             var view = new ReviewView(tree, new ReviewWorker(folder), checkpoints, combatActions);
             tree.ProcessFrame += view.Tick;
             tree.Root.TreeExiting += () =>
@@ -79,6 +88,7 @@ public static class Entry
                 checkpoints?.Dispose();
                 rewards?.Dispose();
                 combatActions?.Dispose();
+                PracticeSandbox.Uninstall();
             };
             GD.Print("[SpireReview] Game review overlay ready (F4).");
         }
@@ -350,6 +360,7 @@ internal sealed class ReviewView : IDisposable
     private readonly Label _details;
     private readonly VBoxContainer _comparison;
     private readonly CombatReviewPanel _combatPanel;
+    private readonly PracticeTriggerBar _practiceBar;
     private readonly ScrollContainer _detailScroll;
     private readonly Label _notes;
     private readonly Control _chart;
@@ -615,6 +626,9 @@ internal sealed class ReviewView : IDisposable
         _combatPanel = new CombatReviewPanel(
             content, _worker.BridgePath, _worker.PythonPath,
             Button, Label, Gold, Ink, Muted, Line);
+        _practiceBar = new PracticeTriggerBar(
+            content, _worker.BridgePath, _worker.PythonPath,
+            () => _overlay.Hide(), Button, Label, Gold, Muted, Line);
 
         BuildSettings(settings);
         BuildHelp(help);
@@ -890,8 +904,11 @@ internal sealed class ReviewView : IDisposable
             return;
         var manager = RunManager.Instance;
         var canOpen = NRun.Instance is null || manager is null || manager.HasRunEnded ||
-            NOverlayStack.Instance?.Peek() is NGameOverScreen;
+            NOverlayStack.Instance?.Peek() is NGameOverScreen ||
+            (PracticeSandbox.IsIsolated && PracticeSandbox.State == PracticeState.Playing);
         _open.Visible = canOpen && !_overlay.Visible;
+        if (PracticeBranch.IsFastForwarding)
+            return;
         if (!canOpen)
             _overlay.Hide();
         var f4 = Input.IsPhysicalKeyPressed(Key.F4);
@@ -907,6 +924,7 @@ internal sealed class ReviewView : IDisposable
         _previousEscape = escape;
         CompletePending();
         _combatPanel.Tick();
+        _practiceBar.Tick();
         if (_listTask is not null)
             _mainStatus.Text = _worker.Progress;
         if (_analysisRun is { } active)
@@ -1394,6 +1412,10 @@ internal sealed class ReviewView : IDisposable
                 _combatPanel.ShowForCombat(_reviewedRun, pos.Floor, 1);
             else
                 _combatPanel.Hide();
+            bool isCombatPoint = pos.ReviewKind == "fight" || (string.IsNullOrEmpty(pos.ReviewKind) && pos.Combat);
+            _practiceBar.ShowForPoint(
+                _reviewedRun, pos.Floor, isCombatPoint, isCombatStepTab: false, Math.Max(1, pos.Round),
+                pos.Id, pos.Session, pos.ReviewSource, pos.ReviewCategory, pos.ReviewKind, pos.Stage, pos.ReviewLabel);
             _chart.QueueRedraw();
             return;
         }
@@ -1402,6 +1424,9 @@ internal sealed class ReviewView : IDisposable
             _combatPanel.ShowForCombat(_reviewedRun, pos.Floor, Math.Max(1, pos.Round));
         else
             _combatPanel.Hide();
+        _practiceBar.ShowForPoint(
+            _reviewedRun, pos.Floor, isCombat: true, isCombatStepTab: true, Math.Max(1, pos.Round),
+            pos.Id, pos.Session, pos.ReviewSource, pos.ReviewCategory, pos.ReviewKind, pos.Stage, pos.ReviewLabel);
         _chart.QueueRedraw();
     }
 
@@ -1409,6 +1434,7 @@ internal sealed class ReviewView : IDisposable
     {
         _comparison.Visible = false;
         _combatPanel.Hide();
+        _practiceBar.Hide();
         _details.TooltipText = "";
         _details.MouseFilter = Control.MouseFilterEnum.Ignore;
         foreach (var child in _comparison.GetChildren())
