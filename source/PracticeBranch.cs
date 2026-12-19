@@ -142,6 +142,7 @@ internal sealed class PracticeExpectedState
     public int? DiscardCount { get; set; }
     public int? ExhaustCount { get; set; }
     public List<string>? Potions { get; set; }
+    public List<string>? Deck { get; set; }
     public List<PracticeCardSpec>? Hand { get; set; }
     public List<PracticeEnemySpec>? Enemies { get; set; }
 }
@@ -157,6 +158,12 @@ internal static class PracticeBranch
     private static readonly MethodInfo? RewardButtonGetRewardMethod = AccessTools.Method(typeof(NRewardButton), "GetReward");
     private static readonly PropertyInfo? RelicStatusProp = AccessTools.Property(typeof(RelicModel), "Status");
     private static readonly FieldInfo? RelicStatusField = AccessTools.Field(typeof(RelicModel), "_status");
+    private static readonly MethodInfo? TreasureOpenChestMethod =
+        AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NTreasureRoom), "OpenChest", Type.EmptyTypes);
+    private static readonly FieldInfo? TreasureIsRelicOpenField =
+        AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NTreasureRoom), "_isRelicCollectionOpen");
+    private static readonly FieldInfo? RestProceedBtnField =
+        AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NRestSiteRoom), "_proceedButton");
 
     private static PracticeLaunchSpec? _lastSpec;
     private static Action? _closeOverlay;
@@ -529,6 +536,7 @@ internal static class PracticeBranch
         }
 
         var claimedRewards = new HashSet<Reward>();
+        Task? treasureOpenTask = null;
 
         foreach (var step in steps)
         {
@@ -543,6 +551,8 @@ internal static class PracticeBranch
                         throw new InvalidOperationException($"房间快进丢弃药水槽位越界：{step.Index}。");
                     if (player.GetPotionAtSlotIndex(step.Index) is not { } pot)
                         throw new InvalidOperationException($"房间快进丢弃药水失败：槽位 {step.Index} 为空。");
+                    if (!string.IsNullOrEmpty(step.Label) && !string.Equals(pot.Id.Entry, step.Label, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException($"房间快进丢弃药水不匹配：槽位 {step.Index} 预期 {step.Label}，实际 {pot.Id.Entry}。");
                     await PotionCmd.Discard(pot);
                     break;
 
@@ -611,16 +621,232 @@ internal static class PracticeBranch
                             throw new InvalidOperationException($"事件快进未匹配到选项：{step.Label}");
 
                         var prevFirstKey = opts[0].TextKey;
-                        run.EventSynchronizer.ChooseLocalOption(idx);
-                        var swNext = Stopwatch.StartNew();
+                        IDisposable? eventCardSelScope = null;
+                        PracticeCardSelector? eventCardSel = null;
+                        if (step.Cards.Count > 0)
+                        {
+                            eventCardSel = BuildDeckCardSelector(step.Cards);
+                            eventCardSelScope = run.CardSelectorStack.UseLocalSelector(eventCardSel);
+                        }
+                        try
+                        {
+                            run.EventSynchronizer.ChooseLocalOption(idx);
+                            var swNext = Stopwatch.StartNew();
+                            while (PracticeSandbox.IsIsolated &&
+                                   state.CurrentRoom is EventRoom er2 &&
+                                   er2.LocalMutableEvent?.CurrentOptions is { Count: > 0 } o2 &&
+                                   o2[0].TextKey == prevFirstKey &&
+                                   swNext.ElapsedMilliseconds < 5000)
+                            {
+                                token.ThrowIfCancellationRequested();
+                                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                            }
+                            if (eventCardSel is not null)
+                            {
+                                var swSel = Stopwatch.StartNew();
+                                while (PracticeSandbox.IsIsolated && eventCardSel.RemainingCardPicks > 0 && swSel.ElapsedMilliseconds < 5000)
+                                {
+                                    token.ThrowIfCancellationRequested();
+                                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                                }
+                                if (eventCardSel.RemainingCardPicks > 0)
+                                    throw new TimeoutException($"事件选牌快进超时，目标卡牌未被消费（剩余 {eventCardSel.RemainingCardPicks} 组）。");
+                                if (!string.IsNullOrEmpty(eventCardSel.LastError))
+                                    throw new InvalidOperationException($"事件选牌快进失败：{eventCardSel.LastError}");
+                            }
+                        }
+                        finally
+                        {
+                            eventCardSelScope?.Dispose();
+                        }
+                    }
+                    break;
+
+                case "RestOption":
+                    {
+                        var sw = Stopwatch.StartNew();
                         while (PracticeSandbox.IsIsolated &&
-                               state.CurrentRoom is EventRoom er2 &&
-                               er2.LocalMutableEvent?.CurrentOptions is { Count: > 0 } o2 &&
-                               o2[0].TextKey == prevFirstKey &&
-                               swNext.ElapsedMilliseconds < 5000)
+                               (MegaCrit.Sts2.Core.Nodes.Rooms.NRestSiteRoom.Instance is not { } rr ||
+                                !GodotObject.IsInstanceValid(rr) ||
+                                rr.Options.Count <= step.Index) &&
+                               sw.ElapsedMilliseconds < 8000)
                         {
                             token.ThrowIfCancellationRequested();
                             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                        }
+                        var restRoom = MegaCrit.Sts2.Core.Nodes.Rooms.NRestSiteRoom.Instance;
+                        if (restRoom is null || !GodotObject.IsInstanceValid(restRoom) || step.Index < 0 || step.Index >= restRoom.Options.Count)
+                            throw new InvalidOperationException($"火堆快进未找到目标选项索引：{step.Index}。");
+
+                        var option = restRoom.Options[step.Index];
+                        restRoom.DisableOptions();
+                        bool ok;
+                        if (step.Cards.Count > 0)
+                        {
+                            var selector = BuildDeckCardSelector(step.Cards);
+                            using (run.CardSelectorStack.UseLocalSelector(selector))
+                            {
+                                ok = await run.RestSiteSynchronizer.ChooseLocalOption(step.Index);
+                            }
+                            if (!string.IsNullOrEmpty(selector.LastError))
+                                throw new InvalidOperationException($"火堆选牌快进失败：{selector.LastError}");
+                            if (selector.RemainingCardPicks > 0)
+                                throw new InvalidOperationException("火堆选牌快进未消费目标卡牌。");
+                        }
+                        else
+                        {
+                            ok = await run.RestSiteSynchronizer.ChooseLocalOption(step.Index);
+                        }
+                        if (!ok)
+                            throw new InvalidOperationException($"火堆快进执行选项失败（index={step.Index}, id={option.OptionId}）。");
+
+                        restRoom.AfterSelectingOption(option);
+                        bool restReady = false;
+                        var swDone = Stopwatch.StartNew();
+                        while (PracticeSandbox.IsIsolated && swDone.ElapsedMilliseconds < 6000)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance is { IsTravelEnabled: true })
+                            {
+                                restReady = true;
+                                break;
+                            }
+                            if (RestProceedBtnField?.GetValue(restRoom) is MegaCrit.Sts2.Core.Nodes.CommonUi.NProceedButton pb && pb.IsEnabled)
+                            {
+                                restReady = true;
+                                break;
+                            }
+                            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                        }
+                        if (!restReady)
+                            throw new TimeoutException($"火堆选项（{option.OptionId}）执行后未能进入可继续状态。");
+                    }
+                    break;
+
+                case "TreasureOpenChest":
+                    {
+                        var sw = Stopwatch.StartNew();
+                        while (PracticeSandbox.IsIsolated &&
+                               (NRun.Instance?.TreasureRoom is not { } tr || !GodotObject.IsInstanceValid(tr)) &&
+                               sw.ElapsedMilliseconds < 8000)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                        }
+                        var treasureRoom = NRun.Instance?.TreasureRoom
+                            ?? throw new InvalidOperationException("宝箱快进失败：当前不在宝箱房间。");
+                        if (TreasureOpenChestMethod?.Invoke(treasureRoom, null) is not Task openTask)
+                            throw new InvalidOperationException("宝箱快进失败：无法调用 NTreasureRoom.OpenChest()。");
+                        treasureOpenTask = openTask;
+
+                        // P1-2: Wait until NTreasureRoom._isRelicCollectionOpen == true (after DoNormalRewards,
+                        // DoExtraRewardsIfNeeded, and InitializeRelics have actually completed), NOT CurrentRelics.Count > 0.
+                        bool relicUiReady = false;
+                        var swRelics = Stopwatch.StartNew();
+                        while (PracticeSandbox.IsIsolated && swRelics.ElapsedMilliseconds < 8000)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (treasureOpenTask.IsFaulted)
+                                throw treasureOpenTask.Exception?.InnerException ?? new InvalidOperationException("打开宝箱任务失败。");
+                            if (TreasureIsRelicOpenField?.GetValue(treasureRoom) is true)
+                            {
+                                relicUiReady = true;
+                                break;
+                            }
+                            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                        }
+                        if (!relicUiReady)
+                            throw new TimeoutException("宝箱开箱后遗物选择界面未就绪。");
+                    }
+                    break;
+
+                case "TreasurePickRelic":
+                case "TreasureSkipRelic":
+                    {
+                        if (step.Kind == "TreasurePickRelic")
+                        {
+                            var relics = run.TreasureRoomRelicSynchronizer.CurrentRelics;
+                            if (relics is null || step.Index < 0 || step.Index >= relics.Count)
+                                throw new InvalidOperationException($"宝箱快进领取遗物索引越界：{step.Index}。");
+                            run.TreasureRoomRelicSynchronizer.PickRelicLocally(step.Index);
+                        }
+                        else
+                        {
+                            run.TreasureRoomRelicSynchronizer.SkipRelicLocally();
+                        }
+
+                        // P1-2: Wait for the native OpenChest() task (including RelicCmd.Obtain & animations)
+                        // to finish completely instead of a fixed frame sleep.
+                        if (treasureOpenTask is not null)
+                        {
+                            using var openTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                            openTimeout.CancelAfter(8000);
+                            await treasureOpenTask.WaitAsync(openTimeout.Token);
+                            treasureOpenTask = null;
+                        }
+                    }
+                    break;
+
+                case "ProceedToMap":
+                    {
+                        // P1-3: Only auto-click genuine Event proceed buttons (IsProceed && !IsLocked).
+                        // Never auto-click substantive single-option events or force-open Map over an unfinished Event.
+                        if (state.CurrentRoom is EventRoom evFinish)
+                        {
+                            for (int pass = 0; pass < 4 && PracticeSandbox.IsIsolated; pass++)
+                            {
+                                if (MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance is { IsOpen: true })
+                                    break;
+                                var curOpts = evFinish.LocalMutableEvent?.CurrentOptions;
+                                if (curOpts is not { Count: 1 })
+                                    break;
+                                var onlyOpt = curOpts[0];
+                                if (!onlyOpt.IsProceed || onlyOpt.IsLocked)
+                                    break;
+                                var prevKey = onlyOpt.TextKey;
+                                run.EventSynchronizer.ChooseLocalOption(0);
+                                var swEv = Stopwatch.StartNew();
+                                while (PracticeSandbox.IsIsolated && swEv.ElapsedMilliseconds < 4000)
+                                {
+                                    token.ThrowIfCancellationRequested();
+                                    if (MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance is { IsOpen: true })
+                                        break;
+                                    var nextOpts = evFinish.LocalMutableEvent?.CurrentOptions;
+                                    if (nextOpts is not { Count: 1 } || nextOpts[0].TextKey != prevKey)
+                                        break;
+                                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                                }
+                            }
+                            if (MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance is not { IsOpen: true } &&
+                                evFinish.LocalMutableEvent?.CurrentOptions is { Count: > 0 } remOpts &&
+                                remOpts.Any(o => !o.IsProceed))
+                            {
+                                throw new InvalidOperationException("事件房仍存在未完成的实质性选项，已中止快进至地图。");
+                            }
+                        }
+
+                        if (MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true })
+                        {
+                            if (MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance is not { IsOpen: true })
+                            {
+                                if (NRun.Instance?.MerchantRoom is { } mr && GodotObject.IsInstanceValid(mr) && mr.Inventory is { IsOpen: true })
+                                    mr.Inventory.Close();
+                                if (NOverlayStack.Instance?.Peek() is NRewardsScreen || state.CurrentRoom is TreasureRoom)
+                                    run.ProceedFromTerminalRewardsScreen();
+                                else
+                                    run.Proceed();
+                            }
+
+                            var swMap = Stopwatch.StartNew();
+                            while (PracticeSandbox.IsIsolated &&
+                                   MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true } &&
+                                   swMap.ElapsedMilliseconds < 8000)
+                            {
+                                token.ThrowIfCancellationRequested();
+                                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                            }
+                            if (MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true })
+                                throw new TimeoutException("房间快进完成后未能进入可旅行的地图选路界面。");
                         }
                     }
                     break;
@@ -697,6 +923,14 @@ internal static class PracticeBranch
                 await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
             }
         }
+    }
+
+    private static PracticeCardSelector BuildDeckCardSelector(List<PracticeCardSpec> cards)
+    {
+        var ids = cards.Select(c => string.IsNullOrEmpty(c.CardId) ? c.Id : c.CardId).Where(s => !string.IsNullOrEmpty(s)).ToArray();
+        var upgs = cards.Select(c => c.Upgrade).ToArray();
+        var pick = new PracticeCardPick(ids, upgs, Array.Empty<int>());
+        return new PracticeCardSelector(cardPicks: new[] { pick });
     }
 
     private static bool MatchesEventOption(MegaCrit.Sts2.Core.Events.EventOption opt, string label)
@@ -1136,6 +1370,18 @@ internal static class PracticeBranch
             var actualDeck = PileType.Deck.GetPile(player).Cards.Count;
             if (actualDeck != exp.DeckCount.Value)
                 throw new InvalidOperationException($"局面核验失败：牌组数量不一致（预期 {exp.DeckCount.Value}，实际 {actualDeck}）。");
+        }
+        if (exp.Deck is { Count: > 0 })
+        {
+            var actualDeck = PileType.Deck.GetPile(player).Cards
+                .Select(c => $"{c.Id.Entry}+{c.CurrentUpgradeLevel}")
+                .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var expectedDeck = exp.Deck
+                .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (!actualDeck.SequenceEqual(expectedDeck, StringComparer.OrdinalIgnoreCase))
+                throw new InvalidOperationException("局面核验失败：牌组卡牌 ID 或升级等级不一致。");
         }
         if (exp.Potions is not null)
         {

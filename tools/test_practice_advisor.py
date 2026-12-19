@@ -119,12 +119,12 @@ class PracticeAdvisorTests(unittest.TestCase):
                 fname = f"{serial:05d}-{'Combat-auto' if auto else 'Combat'}.bin"
                 p = folder / fname
                 p.write_bytes(_make_obs_frame(frame.episode_id, frame.step_id))
-                entries.append((p, serial, auto, "Combat"))
+                entries.append((p, serial, "COMBAT", auto))
             for serial, auto in (extra_entries or ()):
                 fname = f"{serial:05d}-{'Combat-auto' if auto else 'Combat'}.bin"
                 p = folder / fname
                 p.write_bytes(b"CORRUPT")
-                entries.append((p, serial, auto, "Combat"))
+                entries.append((p, serial, "COMBAT", auto))
             entries.sort(key=lambda e: e[1])
 
             with mock.patch.object(practice_advisor.review, "RecordingBackend", _FakeBackend), \

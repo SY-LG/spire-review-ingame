@@ -310,6 +310,231 @@ class PracticeSpecTests(unittest.TestCase):
             self.assertFalse(spec_mp["ok"])
             self.assertIn("多选", spec_mp["error"])
 
+    def test_consume_card_select_sequence_uses_sel_count_and_handles_cancel(self):
+        class _FakeSchema:
+            class Kind:
+                CARD_SELECT = 3
+
+            class Table:
+                ACTIONS = 0
+                CARDS = 1
+
+            class ActionCol:
+                VERB = 0
+                SRC_ROW = 1
+
+            class CardCol:
+                CARD_ID = 0
+                UPGRADE_LEVEL = 1
+                SEL_COUNT = 2
+
+            class Verb:
+                SELECT_CARD = 7
+                CONFIRM_SELECTION = 8
+                CANCEL = 9
+
+        class _FakeVocab:
+            def name(self, _cat, cid):
+                return {10: "ICE_LANCE", 20: "REAPER_FORM"}.get(cid, "")
+
+        class _FakeFrame:
+            def __init__(self, kind, actions, cards):
+                self.kind = kind
+                self.n_actions = len(actions)
+                self._tables = {0: actions, 1: cards}
+
+            def table(self, t):
+                return self._tables[t]
+
+        sc = _FakeSchema()
+        voc = _FakeVocab()
+        cards_cancel = [[10, 0, 1], [20, 0, 0]]
+        cards_confirm = [[10, 0, 0], [20, 0, 1]]
+        # Click ICE_LANCE, then click REAPER_FORM, then CONFIRM_SELECTION -> only REAPER_FORM (SEL_COUNT=1)
+        trace = [
+            (1, _FakeFrame(sc.Kind.CARD_SELECT, [[sc.Verb.SELECT_CARD, 0]], cards_cancel), 0),
+            (2, _FakeFrame(sc.Kind.CARD_SELECT, [[sc.Verb.SELECT_CARD, 1]], cards_confirm), 0),
+            (3, _FakeFrame(sc.Kind.CARD_SELECT, [[sc.Verb.CONFIRM_SELECTION, -1]], cards_confirm), 0),
+        ]
+        sel, cancelled, nxt = practice_spec._consume_card_select_sequence(trace, 0, sc, voc)
+        self.assertFalse(cancelled)
+        self.assertEqual(nxt, 3)
+        self.assertEqual(sel, [{"cardId": "REAPER_FORM", "upgrade": 0}])
+
+        # Cancel flow
+        trace_cancel = [
+            (1, _FakeFrame(sc.Kind.CARD_SELECT, [[sc.Verb.SELECT_CARD, 0]], cards_cancel), 0),
+            (2, _FakeFrame(sc.Kind.CARD_SELECT, [[sc.Verb.CANCEL, -1]], cards_cancel), 0),
+        ]
+        sel2, cancelled2, nxt2 = practice_spec._consume_card_select_sequence(trace_cancel, 0, sc, voc)
+        self.assertTrue(cancelled2)
+        self.assertEqual(nxt2, 2)
+        self.assertEqual(sel2, [])
+
+        # Two sequential independent CARD_SELECT flows must NOT be merged (stops at first CONFIRM_SELECTION)
+        trace_two = [
+            (1, _FakeFrame(sc.Kind.CARD_SELECT, [[sc.Verb.CONFIRM_SELECTION, -1]], cards_cancel), 0),
+            (2, _FakeFrame(sc.Kind.CARD_SELECT, [[sc.Verb.CONFIRM_SELECTION, -1]], cards_confirm), 0),
+        ]
+        sel_a, can_a, nxt_a = practice_spec._consume_card_select_sequence(trace_two, 0, sc, voc)
+        self.assertFalse(can_a)
+        self.assertEqual(nxt_a, 1)
+        self.assertEqual(sel_a, [{"cardId": "ICE_LANCE", "upgrade": 0}])
+        sel_b, can_b, nxt_b = practice_spec._consume_card_select_sequence(trace_two, nxt_a, sc, voc)
+        self.assertFalse(can_b)
+        self.assertEqual(nxt_b, 2)
+        self.assertEqual(sel_b, [{"cardId": "REAPER_FORM", "upgrade": 0}])
+
+    def test_extract_reward_prefix_merges_discard_potion_in_serial_order(self):
+        from unittest import mock
+
+        class _Schema:
+            class G:
+                TOTAL_FLOOR = 0
+            class Kind:
+                MAP = 1
+                REWARD = 4
+                CARD_REWARD = 5
+            class Table:
+                ACTIONS = 0
+                POTIONS = 1
+            class ActionCol:
+                VERB = 0
+                SRC_ROW = 1
+            class PotionCol:
+                POTION_ID = 0
+                SLOT = 1
+            class Verb:
+                DISCARD_POTION = 5
+                CHOOSE_OPTION = 11
+
+        class _Vocab:
+            def name(self, cat, idx):
+                return {("potion", 42): "CLARITY"}.get((cat, idx), "")
+
+        class _Backend:
+            schema = _Schema
+            def vocab(self):
+                return _Vocab()
+
+        class _Frame:
+            def __init__(self, floor, kind, ep=1, actions=None, potions=None):
+                self.gvals = [floor]
+                self.kind = kind
+                self.episode_id = ep
+                self._actions = actions or []
+                self._potions = potions or []
+                self.n_actions = len(self._actions)
+            def table(self, t):
+                return self._actions if t == _Schema.Table.ACTIONS else self._potions
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rlog = root / "reward-actions.jsonl"
+            rlog.write_text(
+                "\n".join([
+                    json.dumps({"seed": "S1", "start": 100, "floor": 7, "session": "sess-1", "seq": 1, "open_frame": 720, "card_frame": 0, "type": "gold", "amount": 20}),
+                    json.dumps({"seed": "S1", "start": 100, "floor": 7, "session": "sess-1", "seq": 2, "open_frame": 723, "card_frame": 724, "type": "card", "cards": [{"id": "SPUR", "upgrade": 0}]}),
+                    json.dumps({"seed": "S1", "start": 100, "floor": 7, "session": "sess-1", "seq": 3, "open_frame": 726, "card_frame": 0, "type": "potion", "id": "TOUCH_OF_INSANITY"}),
+                ]),
+                encoding="utf-8",
+            )
+            sess_dir = root / "frames" / "sess-1"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            entries = [
+                (sess_dir / "00725-Reward.bin", 725, "REWARD", False),
+                (sess_dir / "00728-Map.bin", 728, "MAP", False),
+            ]
+            # #725 discards CLARITY in slot 0 (after card pick #724, before potion claim #726)
+            stream = [
+                (725, None, False, _Frame(7, _Schema.Kind.REWARD, actions=[[5, 0]], potions=[[42, 0]]), True, 0),
+                (728, None, False, _Frame(7, _Schema.Kind.MAP, actions=[[11, 0]]), True, 0),
+            ]
+            run = {"seed": "S1", "start_time": 100}
+            with mock.patch.object(practice_spec.review, "frame_files", return_value=entries), \
+                 mock.patch.object(practice_spec.review, "picked_actions", return_value={}), \
+                 mock.patch.object(practice_spec.review, "recorded_decisions", return_value=stream):
+                steps, err = practice_spec._extract_reward_prefix_steps(
+                    rlog, run, 7, "sess-1", 728, "route", frames_root=root / "frames", backend=_Backend()
+                )
+            self.assertEqual(err, "")
+            self.assertEqual(
+                [(s["kind"], s.get("label"), s.get("index")) for s in steps],
+                [
+                    ("RewardClaim", "GoldReward", -1),
+                    ("RewardClaim", "CardReward", -1),
+                    ("DiscardPotion", "CLARITY", 0),
+                    ("RewardClaim", "PotionReward", -1),
+                    ("ProceedToMap", "", -1),
+                ],
+            )
+
+    def test_validate_turn_start_advisor_frame_rejects_stale_map_and_auto(self):
+        from unittest import mock
+
+        class _Schema:
+            class G:
+                TOTAL_FLOOR = 0
+                IN_COMBAT = 1
+                COMBAT_ROUND = 2
+            class Kind:
+                _MAP = {1: "MAP", 2: "COMBAT", 10: "CARD_SELECT"}
+                def __init__(self, v):
+                    self.name = self._MAP[v]
+
+        class _Frame:
+            def __init__(self, floor, kind, in_combat=1, combat_round=1):
+                self.gvals = [floor, in_combat, combat_round]
+                self.kind = kind
+
+        class _Backend:
+            schema = _Schema
+            def __init__(self, mapping):
+                self._mapping = mapping
+            def decode(self, raw: bytes):
+                return self._mapping[raw]
+
+        with tempfile.TemporaryDirectory() as td:
+            frames_root = Path(td)
+            sess_dir = frames_root / "sess-1"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            f_map = sess_dir / "00894-Map.bin"
+            f_auto = sess_dir / "00895-Combat-auto.bin"
+            f_combat = sess_dir / "00896-Combat.bin"
+            f_cs = sess_dir / "00897-CardSelect.bin"
+            f_prev_round = sess_dir / "00898-Combat.bin"
+            f_map.write_bytes(b"map")
+            f_auto.write_bytes(b"auto")
+            f_combat.write_bytes(b"combat")
+            f_cs.write_bytes(b"cs")
+            f_prev_round.write_bytes(b"prev_round")
+            entries = [
+                (f_map, 894, "MAP", False),
+                (f_auto, 895, "COMBAT", True),
+                (f_combat, 896, "COMBAT", False),
+                (f_cs, 897, "CARD_SELECT", False),
+                (f_prev_round, 898, "COMBAT", False),
+            ]
+            be = _Backend({
+                b"map": _Frame(48, 1, in_combat=0, combat_round=0),
+                b"auto": _Frame(49, 2, in_combat=1, combat_round=1),
+                b"combat": _Frame(49, 2, in_combat=1, combat_round=4),
+                b"cs": _Frame(49, 10, in_combat=1, combat_round=4),
+                b"prev_round": _Frame(49, 2, in_combat=1, combat_round=3),
+            })
+            with mock.patch.object(practice_spec.review, "frame_files", return_value=entries):
+                # Prior-floor MAP rejected
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 894, 49, "TurnStart", target_turn=1, backend=be))
+                # -auto.bin rejected
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 895, 49, "TurnStart", target_turn=1, backend=be))
+                # Stale previous-round frame (round 3 when requesting round 4) rejected
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 898, 49, "TurnStart", target_turn=4, backend=be))
+                # Valid COMBAT on target round accepted for TurnStart
+                self.assertEqual(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 896, 49, "TurnStart", target_turn=4, backend=be), f_combat)
+                # CARD_SELECT rejected for TurnStart, accepted for PendingChoice on matching round
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 897, 49, "TurnStart", target_turn=4, backend=be))
+                self.assertEqual(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 897, 49, "PendingChoice", target_turn=4, backend=be), f_cs)
+
 
 if __name__ == "__main__":
     unittest.main()

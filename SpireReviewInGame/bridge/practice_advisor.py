@@ -165,7 +165,7 @@ def extract_floor_prefix(
     vocab = backend.vocab()
     logs = review.picked_actions(adv_dir, [folder])
     raw_by_serial = {ser: path.read_bytes() for path, ser, _, _ in entries}
-    expected_non_auto_serials = {ser for _, ser, auto, _ in entries if not auto and ser <= target_serial}
+    expected_non_auto_serials = {ser for _, ser, _, auto in entries if not auto and ser <= target_serial}
 
     # First pass: collect decoded stream up to target_serial and verify target frame itself.
     stream: list[dict[str, Any]] = []
