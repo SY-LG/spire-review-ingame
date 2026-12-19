@@ -2,6 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
     <AssemblyName>SpireReviewInGame</AssemblyName>
+    <Version>0.14.1-dev</Version>
     <Nullable>enable</Nullable>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
