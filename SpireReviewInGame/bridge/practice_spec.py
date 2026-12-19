@@ -92,6 +92,15 @@ def find_room_checkpoints(archive_dir: Path | None, floor: int, *, want_finished
     return candidates
 
 
+def _run_character(run: dict) -> str:
+    players = run.get("players")
+    if isinstance(players, list) and players and isinstance(players[0], dict):
+        cid = str(players[0].get("character") or players[0].get("character_id") or "").strip()
+        if cid:
+            return cid.rsplit(".", 1)[-1].upper()
+    return ""
+
+
 def _extract_event_choice_keys(run: dict, floor: int) -> list[str]:
     history = run.get("map_point_history") or []
     cur = 0
@@ -775,6 +784,9 @@ def build_practice_spec(
             "ok": True,
             "error": "",
             "kind": "room",
+            "character": _run_character(run),
+            "advisorSession": eff_session,
+            "advisorSerial": eff_serial,
             "runHash": run_hash,
             "checkpointPath": str(save_path),
             "checkpointHash": _file_sha256(save_path),
@@ -913,6 +925,9 @@ def build_practice_spec(
             "ok": True,
             "error": "",
             "kind": "combat",
+            "character": _run_character(run),
+            "advisorSession": target_frame_sess or eff_session,
+            "advisorSerial": target_frame_ser or eff_serial,
             "runHash": run_hash,
             "checkpointPath": str(save_path),
             "checkpointHash": _file_sha256(save_path),

@@ -13,6 +13,7 @@ import combat_actions
 import combat_diff
 import combat_replay
 import practice_spec
+import practice_advisor
 import review
 import room_replay
 import saved_reports
@@ -609,7 +610,10 @@ def run_combat_diff_task(args, progress):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("task", choices=("list", "analyze", "combat-takeover", "combat-diff", "practice-spec"))
+    parser.add_argument("task", choices=(
+        "list", "analyze", "combat-takeover", "combat-diff",
+        "practice-spec", "practice-advisor-rebuild", "practice-advisor-reset",
+    ))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--run", type=Path)
     parser.add_argument("--floor", type=int, default=0)
@@ -625,6 +629,13 @@ def main():
     parser.add_argument("--review-source", default="")
     parser.add_argument("--review-category", default="")
     parser.add_argument("--label", default="")
+    parser.add_argument("--advisor-host", default="127.0.0.1")
+    parser.add_argument("--advisor-port", type=int, default=47800)
+    parser.add_argument("--practice-game", default="")
+    parser.add_argument("--live-episode", type=int, default=-1)
+    parser.add_argument("--character", default="")
+    parser.add_argument("--zero-prefix", action="store_true")
+    parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--progressive", action="store_true")
     parser.add_argument("--preview", type=Path)
     parser.add_argument("--priority", type=Path)
@@ -682,6 +693,26 @@ def main():
             review_source=args.review_source,
             review_category=args.review_category,
             label=args.label,
+        )
+    elif args.task == "practice-advisor-rebuild":
+        data = practice_advisor.rebuild_advisor_context(
+            host=args.advisor_host,
+            port=args.advisor_port,
+            practice_game=args.practice_game,
+            live_episode=args.live_episode,
+            character=args.character,
+            advisor_session=args.advisor_session,
+            floor=args.floor,
+            target_serial=args.advisor_serial,
+            zero_prefix=args.zero_prefix,
+            timeout_sec=args.timeout,
+        )
+    elif args.task == "practice-advisor-reset":
+        data = practice_advisor.reset_practice_game(
+            host=args.advisor_host,
+            port=args.advisor_port,
+            practice_game=args.practice_game,
+            timeout_sec=min(args.timeout, 5.0),
         )
     else:
         data = run_list()
