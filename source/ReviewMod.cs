@@ -159,7 +159,7 @@ internal sealed class ReviewWorker : IDisposable
                 FileShare.ReadWrite | FileShare.Delete, bufferSize: 16384, useAsync: true);
             var hash = Convert.ToHexString(await SHA256.HashDataAsync(input).ConfigureAwait(false)).ToLowerInvariant();
             var path = Path.Combine(System.Environment.GetFolderPath(
-                System.Environment.SpecialFolder.LocalApplicationData), "SpireReview", "reports", hash + ".json");
+                System.Environment.SpecialFolder.LocalApplicationData), "SpireReview", "reports", "battle-inventory", hash + ".json");
             var report = await ReadPreview(path, CancellationToken.None).ConfigureAwait(false);
             if (report is null || format <= 0 || report.CacheFormat != format ||
                 (revision > 0 && report.ReplayRevision != revision) || string.IsNullOrEmpty(report.SavedAt) ||
@@ -388,7 +388,8 @@ internal sealed partial class ReviewView : IDisposable
     private readonly HashSet<string> _scope = new(ScopeOptions.Select(option => option.Category));
     private readonly List<Button> _tabs = new();
     private readonly Font _font;
-    private const string AiSuffix = " - AI一选";
+    private const string AiFirstChoice = "AI 一选";
+    private const string AiSuffix = " - " + AiFirstChoice;
     private Task<RunIndex>? _listTask;
     private Task<Report>? _reportTask;
     private RunChoice? _analysisRun;
@@ -410,7 +411,7 @@ internal sealed partial class ReviewView : IDisposable
     private int _pointIndex = -1;
     private bool _previousF4;
     private bool _previousEscape;
-    private bool _zoom;
+    private readonly Button _zoom;
     private int _selectedRun = -1;
     private Tab _tab;
     private enum Tab { Curve, Battles }
@@ -564,15 +565,15 @@ internal sealed partial class ReviewView : IDisposable
         plotHeader.AddChild(_previousPoint);
         plotHeader.AddChild(_pointCount);
         plotHeader.AddChild(_nextPoint);
-        var zoom = Button("放大曲线");
-        zoom.ToggleMode = true;
-        plotHeader.AddChild(zoom);
+        _zoom = Button("放大曲线");
+        _zoom.ToggleMode = true;
+        plotHeader.AddChild(_zoom);
         _chart = new Control
         {
             CustomMinimumSize = new Vector2(100, 174), MouseFilter = Control.MouseFilterEnum.Stop,
         };
         chartArea.AddChild(_chart);
-        zoom.Toggled += state => { _zoom = state; _chart.QueueRedraw(); };
+        _zoom.Toggled += _ => _chart.QueueRedraw();
         _chart.Draw += DrawChart;
         _chart.Resized += _chart.QueueRedraw;
         _chart.GuiInput += PlotInput;
@@ -602,12 +603,11 @@ internal sealed partial class ReviewView : IDisposable
             var index = (int)id;
             var category = ScopeOptions[index].Category;
             var enabled = !scopePopup.IsItemChecked(index);
-            scopePopup.SetItemChecked(index, enabled);
             if (enabled)
                 _scope.Add(category);
             else
                 _scope.Remove(category);
-            _scopeMenu.Text = _scope.Count == ScopeOptions.Length ? "范围 ▾" : $"范围 {_scope.Count}/{ScopeOptions.Length} ▾";
+            SyncScopeMenu();
             RefreshReviewList();
         };
         listHeader.AddChild(_scopeMenu);
@@ -634,7 +634,6 @@ internal sealed partial class ReviewView : IDisposable
         _viewBattle.Visible = false;
         _viewBattle.Pressed += () =>
         {
-            _lens = Lens.Hands;
             _reveal = true;
             Switch(Tab.Battles);
         };
@@ -653,7 +652,7 @@ internal sealed partial class ReviewView : IDisposable
         // Keep the practice controls outside the battle panel, which is rebuilt on every selection.
         _practiceBar = new PracticeTriggerBar(
             main, _worker.BridgePath, _worker.PythonPath,
-            () => { _overlay.Hide(); TickReplayQueue(); }, Button, Label, Gold, Muted, Line);
+            PreparePractice, Button, Label, Gold, Muted, Line);
 
         BuildSettings(settings);
         BuildHelp(help);
@@ -750,8 +749,8 @@ internal sealed partial class ReviewView : IDisposable
 
     private void BuildSettings(Button opener)
     {
-        var (body, _, close) = BuildDialog(opener, "复算设置", new Vector2(618, 560),
-            "自动重打设置保存在本机。并行计算和局外优先从下次分析起生效。\n要复算已保存的报告，请点击「重新分析」。");
+        var (body, _, close) = BuildDialog(opener, "复算设置", new Vector2(660, 660),
+            "自动托管和分歧设置保存在本机。并行计算和局外优先从下次分析起生效。");
         Button SwitchOption(string name, string description, bool enabled, Action<bool> write)
         {
             var row = Row(Surface(body, 0), 16);
@@ -784,8 +783,9 @@ internal sealed partial class ReviewView : IDisposable
             _worker.ChoicesFirst, value => _worker.ChoicesFirst = value);
         var recordCombat = SwitchOption("录制战斗动作", "记录每场战斗内真实执行的出牌、药水与选牌动作，用于模型重打与逐回合分歧分析。",
             _combatActions?.Enabled ?? false, value => { if (_combatActions is not null) _combatActions.Enabled = value; });
-        var auto = SwitchOption("打开复盘时自动 AI 重打", "逐场从第 1 回合开始，优先读取已有结果。关闭报告后停止自动重打。", _autoEnabled, SetAuto);
-        TrapFocus(close, parallel, choices, recordCombat, auto);
+        var auto = SwitchOption("打开复盘时自动 AI 托管", "逐场从第 1 回合开始，优先读取已有结果。关闭报告后停止。", _autoEnabled, SetAuto);
+        var diff = SwitchOption("自动分析 AI 分歧", "打开战斗后，等整局分析和 AI 托管完成，再逐回合对比本场打法。", _autoDiff, SetAutoDiff);
+        TrapFocus(close, parallel, choices, recordCombat, auto, diff);
     }
 
     private void BuildHelp(Button opener)
@@ -843,7 +843,7 @@ internal sealed partial class ReviewView : IDisposable
             };
         }
         TrapFocus(items.Select(item => item.Button).Prepend(close).ToArray());
-        opener.Pressed += () => Expand(0);
+        opener.Pressed += () => Expand(-1);
     }
 
     private void AddExampleRow(Node table, params (string Text, Color Color)[] cells)
@@ -944,14 +944,16 @@ internal sealed partial class ReviewView : IDisposable
         if (_overlay.Visible && escape && !_previousEscape)
         {
             if (_activeDialog is not null) _activeDialog.Hide();
+            else if (InLab && _pile != null) CloseInventory();
             else _overlay.Hide();
         }
         _previousF4 = f4;
         _previousEscape = escape;
         CompletePending();
         _combatPanel.Tick();
+        var returning = ReturnFromPractice();
         _practiceBar.Tick();
-        TickReplayQueue();
+        TickReplayQueue(pauseOnReturn: returning);
         TickLab();
         if (_listTask is not null)
             _mainStatus.Text = _worker.Progress;
@@ -1193,13 +1195,15 @@ internal sealed partial class ReviewView : IDisposable
         _report = report;
         _queueDirty = true;
         _headline.Text = report.Title + "  ·  " + report.Result;
-        _mainStatus.Text = report.Date + "    " + report.Version + "    " + report.Decisions.Count + " 个决策画面";
+        _mainStatus.Text = report.Date + "    " + report.Version + "    " + report.Decisions.Count + " 条决策记录";
         if (DateTimeOffset.TryParse(report.SavedAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out var savedAt))
         {
             var stamp = savedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
             _mainStatus.Text += report.FromCache ? $"    本地结果 · {stamp}" : $"    已保存 · {stamp}";
         }
         _mainStatus.TooltipText = report.Model.Count > 0 ? "模型  " + string.Join("、", report.Model) : "";
+        if (report.CombatActions > 0)
+            _mainStatus.TooltipText += $"\n战斗操作 {report.CombatActions} 手，已估值 {report.CombatActions - report.UnvaluedActions} 手";
         _notes.Text = string.Join("  ", report.Warnings.Distinct().Take(2));
         _notes.TooltipText = string.Join("\n", report.Warnings.Distinct());
         _notes.Visible = _notes.Text.Length > 0;
@@ -1245,6 +1249,14 @@ internal sealed partial class ReviewView : IDisposable
         if (preserveListScroll)
             RestoreListScroll(scroll);
         _chart.QueueRedraw();
+    }
+
+    private void SyncScopeMenu()
+    {
+        var popup = _scopeMenu.GetPopup();
+        for (var i = 0; i < ScopeOptions.Length; i++)
+            popup.SetItemChecked(i, _scope.Contains(ScopeOptions[i].Category));
+        _scopeMenu.Text = _scope.Count == ScopeOptions.Length ? "范围 ▾" : $"范围 {_scope.Count}/{ScopeOptions.Length} ▾";
     }
 
     private void RefreshReviewList(bool orderChanged = false)
@@ -1835,7 +1847,7 @@ internal sealed partial class ReviewView : IDisposable
     private (double Low, double High) Limits()
     {
         var values = _points.Where(row => row.Pwin.HasValue).Select(row => row.Pwin!.Value).ToArray();
-        if (!_zoom || values.Length == 0)
+        if (!_zoom.ButtonPressed || values.Length == 0)
             return (0, 1);
         return (Math.Max(0, Math.Floor(values.Min() * 20) / 20 - .025),
             Math.Min(1, Math.Ceiling(values.Max() * 20) / 20 + .025));
@@ -2044,6 +2056,8 @@ internal sealed class Report
     public string Version { get; set; } = "";
     [JsonPropertyName("saved_at")] public string SavedAt { get; set; } = "";
     [JsonPropertyName("from_cache")] public bool FromCache { get; set; }
+    [JsonPropertyName("combat_actions")] public int CombatActions { get; set; }
+    [JsonPropertyName("unvalued_actions")] public int UnvaluedActions { get; set; }
     public List<string> Model { get; set; } = new();
     public List<Position> Points { get; set; } = new();
     public List<Position> Decisions { get; set; } = new();
@@ -2165,10 +2179,12 @@ internal sealed class Position
     [JsonPropertyName("queued_execution")] public bool QueuedExecution { get; set; }
     [JsonPropertyName("live_result")] public bool LiveResult { get; set; }
     [JsonPropertyName("combat_seq")] public int? CombatSequence { get; set; }
+    [JsonPropertyName("combat_attempt")] public string CombatAttempt { get; set; } = "";
     public bool Reloaded { get; set; }
     public double? Hp { get; set; }
     [JsonPropertyName("max_hp")] public double? MaxHp { get; set; }
     public double? Pwin { get; set; }
+    [JsonPropertyName("choice_before_pwin")] public double? ChoiceBeforePwin { get; set; }
     [JsonPropertyName("action_after_pwin")] public double? ActionAfterPwin { get; set; }
     [JsonPropertyName("action_after_hp")] public double? ActionAfterHp { get; set; }
     public List<Choice> Top { get; set; } = new();
@@ -2185,6 +2201,33 @@ internal sealed class HandContext
     public List<EnemyState>? Enemies { get; set; }
     public List<string>? Hand { get; set; }
     public List<string>? Potions { get; set; }
+    public BattleInventory? Inventory { get; set; }
+}
+
+internal sealed class BattleInventory
+{
+    public string? RoomType { get; set; }
+    public int PlayerTurn { get; set; }
+    public string? PlayerPhase { get; set; }
+    public bool? CanGainGold { get; set; }
+    public bool? Marked { get; set; }
+    public List<BattleRelic>? Relics { get; set; }
+    public List<PileCard>? Draw { get; set; }
+    public List<PileCard>? Discard { get; set; }
+    public List<PileCard>? Exhaust { get; set; }
+}
+
+internal sealed record RelicStart(bool Spent, int? Amount, bool? AfterRest);
+internal sealed record BattleRelic(string Id, string Name, int Pos, int? Counter, string Status, bool Used, bool Melted,
+    RelicStart? Start = null, int? TriggerTurn = null, bool Armed = false, bool Lost = false, int? LastArmedTurn = null);
+internal sealed record CardModifier(string Id, string Name, int Amount)
+{
+    public string Label => Amount > 1 ? Name + " " + Amount : Name;
+}
+internal sealed record PileCard(string Id, string Name, int Count, int Level, int? Pos,
+    string Cost, string? Stars, CardModifier? Enchant, CardModifier? Affliction)
+{
+    public string Title => Level switch { 0 => Name, 1 => Name + "+", _ => Name + "+" + Level };
 }
 
 internal sealed class EnemyState

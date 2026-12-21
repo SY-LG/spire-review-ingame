@@ -14,7 +14,11 @@ internal sealed partial class ReviewView
     private static readonly string ReviewHome = Path.Combine(
         System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),"SpireReview");
     private static string AutoPath => Path.Combine(ReviewHome,"auto-replay.disabled");
-    private bool _autoEnabled = !File.Exists(AutoPath), _paused, _queueDirty;
+    private static string AutoDiffPath => Path.Combine(ReviewHome,"auto-diff.disabled");
+    private bool _autoEnabled = !File.Exists(AutoPath), _autoDiff = !File.Exists(AutoDiffPath);
+    private bool _paused, _queueDirty;
+    // Only battles opened in this report are queued for an independent comparison.
+    private readonly List<int> _diffRequested = new();
     private string? _queueRun;
     private int[] _jobs = Array.Empty<int>();
     private CancellationTokenSource? _scanCancel;
@@ -32,16 +36,33 @@ internal sealed partial class ReviewView
 
     private void SetAuto(bool on)
     {
-        _autoEnabled=on; _paused=false; _dirty=_queueDirty=true;
+        _autoEnabled=on;
+        if(!on && _combatPanel.AutomaticReplay) _combatPanel.StopAutomatic();
+        SaveAutomatic(AutoPath, on, "AI 托管");
+    }
+
+    private void SetAutoDiff(bool on)
+    {
+        _autoDiff=on;
+        if(!on){
+            _diffRequested.Clear();
+            if(_combatPanel.AutomaticDiff) _combatPanel.StopAutomatic();
+        }
+        SaveAutomatic(AutoDiffPath, on, "AI 分歧");
+    }
+
+    private void SaveAutomatic(string file, bool on, string label)
+    {
+        if(on) _paused=false;
+        _dirty=_queueDirty=true;
         try {
             Directory.CreateDirectory(ReviewHome);
-            if(on) File.Delete(AutoPath);
-            else File.WriteAllText(AutoPath,"off");
+            if(on) File.Delete(file);
+            else File.WriteAllText(file,"off");
         } catch(Exception ex) {
-            _notes.Text="自动重打设置仅本次生效，无法保存："+ex.Message;
+            _notes.Text=label+"设置仅本次生效，无法保存："+ex.Message;
             _notes.Visible=true;
         }
-        if(!on) _combatPanel.StopAutomatic();
     }
 
     // Only pair an explicit end with the same final attempt. Missing HP stays unknown.
@@ -108,21 +129,36 @@ internal sealed partial class ReviewView
         header.MoveChild(_autoInfo,1);header.MoveChild(_pause,2);
     }
 
-    private void TickReplayQueue()
+    private void TickReplayQueue(bool pauseOnReturn = false)
     {
         string? path=_overlay.Visible && _report!=null ? _reviewedRun : null;
         if(_queueRun!=path){
             _combatPanel.DropOtherRun(path);
             _scanCancel?.Cancel(); _scanCancel?.Dispose(); _scanCancel=null;
             _scan=null; _recorded=null; _scanError="";
+            _diffRequested.Clear();
             _queueRun=path; _paused=false; _jobs=Array.Empty<int>();
             _queueDirty=_dirty=true;
             if(path!=null)
-                foreach(var k in _errorsAB.Keys.Where(k=>k.path==path && k.start==1).ToArray())
+                foreach(var k in _errorsAB.Keys.Where(k=>k.path==path && k.start is 0 or 1).ToArray())
                     _errorsAB.Remove(k);
         }
         if(path==null){
             _autoInfo.Hide();_pause.Hide();return;
+        }
+        if(pauseOnReturn){
+            _paused=true;
+            _combatPanel.StopAutomatic();
+            _queueDirty=_dirty=true;
+        }
+        if(_autoDiff && InLab && _run==path && _floor>0 && !_diffRequested.Contains(_floor)){
+            _diffRequested.Add(_floor);
+            _queueDirty=_dirty=true;
+        }
+        bool analyzing = _reportTask!=null || _pendingAnalysis!=null || _readTask!=null || _listTask!=null;
+        if(analyzing && _combatPanel.AutomaticDiff){
+            _combatPanel.StopAutomatic();
+            _dirty=_queueDirty=true;
         }
         // Progress and counts do not need a redraw on every game frame.
         ulong now=Time.GetTicksMsec();
@@ -134,38 +170,52 @@ internal sealed partial class ReviewView
             _queueDirty=false;
         }
         if(_jobs.Length==0){_autoInfo.Hide();_pause.Hide();return;}
-        _autoInfo.Visible=_autoEnabled;
+        _autoInfo.Visible=_autoEnabled || _diffRequested.Count>0;
         if(_recorded==null && _scanError.Length==0){
             if(_scan==null){
                 _scanCancel=new CancellationTokenSource();
                 var token=_scanCancel.Token;
                 _scan=Task.Run(()=>RecordedFloors(path,token),token);
             }
-            if(!_scan.IsCompleted){_autoInfo.Text="AI 重打  ·  检查录制";_pause.Hide();return;}
+            if(!_scan.IsCompleted){_autoInfo.Text="检查战斗录制…";_pause.Hide();return;}
             try { _recorded=_scan.GetAwaiter().GetResult(); }
             catch(Exception e){ _scanError="无法读取战斗录制："+e.Message; }
             _dirty=true;
         }
-        if(!_autoEnabled){_pause.Hide();return;}
-        int ok=0, missing=0, failed=0, next=0;
-        foreach(var floor in _jobs){
-            var key=(path,floor,1);
-            if(_errorsAB.ContainsKey(key)) failed++;
-            else if(_resultsAB.ContainsKey(key)) ok++;
-            else if(_recorded==null || !_recorded.ContainsKey(floor))missing++;
-            else if(next==0)next=floor;
-        }
-        if(next!=0 && !_paused && !_combatPanel.Busy){
-            _combatPanel.Request(path,next,1,false,true);
+        var replay = _autoEnabled ? QueueStatus(path, _jobs, 1) : default;
+        var diff = _autoDiff ? QueueStatus(path, _diffRequested, 0) : default;
+        // Manual takeover already has priority in CombatReviewPanel. A new report
+        // or a newly available whole-fight replay must also preempt an auto diff.
+        if(replay.Next>0 && _combatPanel.AutomaticDiff) _combatPanel.StopAutomatic();
+        bool comparing = replay.Next==0 && diff.Total>0;
+        var pending = comparing ? diff : replay;
+        bool waiting = comparing && analyzing;
+        if(pending.Next>0 && !_paused && !waiting && !_combatPanel.Busy){
+            _combatPanel.Request(path, pending.Next, comparing ? 0 : 1, automatic:true);
             _dirty=true;
         }
-        _pause.Visible=next!=0;
+        _pause.Visible=pending.Next>0;
         _pause.Text=_paused?"继续":"暂停";
-        string state=next!=0 ? _paused?"已暂停":_combatPanel.ManualBusy?"手动优先":$"第 {next} 层" :
-            (failed+missing)>0 ? $"{failed+missing} 场无结果" : "完成";
-        _autoInfo.Text=$"AI 重打  {ok}/{_jobs.Length}   ·   {state}";
+        string state=pending.Next!=0 ? _paused?"已暂停":_combatPanel.ManualBusy?"手动优先":
+            waiting?"等待整局分析":$"第 {pending.Next} 层" :
+            pending.Failed+pending.Missing>0 ? $"{pending.Failed+pending.Missing} 场无结果" : "完成";
+        _autoInfo.Text=$"{(comparing?"AI 分歧":AiTakeover)}  {pending.Done}/{pending.Total}   ·   {state}";
         _autoInfo.TooltipText=_scanError.Length>0?_scanError:
-            $"成功 {ok} 场，失败 {failed} 场，缺录制 {missing} 场。"+(_combatPanel.Busy?"\n"+_combatPanel.Progress:"");
+            $"成功 {pending.Done} 场，失败 {pending.Failed} 场，缺录制 {pending.Missing} 场。"+(_combatPanel.Busy?"\n"+_combatPanel.Progress:"");
+    }
+
+    private (int Next,int Done,int Failed,int Missing,int Total) QueueStatus(string path, IReadOnlyList<int> floors, int start)
+    {
+        int next=0, done=0, failed=0, missing=0;
+        foreach(var floor in floors){
+            var key=(path,floor,start);
+            if(_errorsAB.ContainsKey(key)) failed++;
+            else if(_resultsAB.ContainsKey(key)) done++;
+            else if(_recorded==null || !_recorded.ContainsKey(floor)) missing++;
+            else if(next==0 || _combatPanel.Running(path,floor,start)
+                || (start==0 && floor==_floor && !_combatPanel.AutomaticDiff)) next=floor;
+        }
+        return (next,done,failed,missing,floors.Count);
     }
 
     private enum SortBy { Floor, Win, Gap, Damage }
@@ -195,7 +245,7 @@ internal sealed partial class ReviewView
         bool failed=_errorsAB.TryGetValue(key,out var reason);
         bool missing=_queueRun==_run && _recorded!=null && !_recorded.ContainsKey(p.Floor);
         string state=failed?"重打失败":Valid(sim)?"缺血量":_scanError!=""?"读取失败":missing?"缺录制":
-            _combatPanel.Automatic && _combatPanel.BusyFloor==p.Floor?"重打中":!_autoEnabled?"未分析":_paused?"已暂停":"排队中";
+            _combatPanel.Running(_run,p.Floor,1)?"重打中":!_autoEnabled?"未分析":_paused?"已暂停":"排队中";
         if(failed || !Yes(sim,"ok") || Num(sim,"floor")!=p.Floor || Num(sim,"fromTurn")!=1 || Num(sim,"maxTurns")!=0)
             ai=null;
         if(actual.HasValue && end.HasValue && actual.Value!=end.Value){
@@ -242,18 +292,20 @@ internal sealed partial class ReviewView
         foreach(var c in parent.GetChildren()){parent.RemoveChild(c);c.QueueFree();}
     }
 
-    private string ScaleCaption=>_order switch{
+    private string? ScaleCaption=>_order switch{
         SortBy.Gap=>"战后血量差  ·  实战减 AI",
         SortBy.Damage=>"战前减战后  ·  含回血",
-        _=>"预计通关率变化  ·  百分点"
+        _=>null
     };
 
     private void Overview(Fight[] fights,int at)
     {
-        int previous=_battleScroll?.ScrollVertical??0;
+        int previous=_battleScroll?.ScrollVertical??_savedBattleScroll;
+        _savedBattleScroll=previous;
         _battleScroll=null;
         ClearChildren(_stack);
         if(!SideList){_reveal=false;return;}
+        if(_pile.HasValue){ InventorySidebar(); _reveal=false;return; }
         var top=Row(_stack,6);
         TextCell(top,"战斗总览",21,Gold);
         TextCell(top,$"{at+1} / {fights.Length}",16,Muted,76,true);
@@ -286,13 +338,17 @@ internal sealed partial class ReviewView
             sc.ScrollVertical=previous;
             if(reveal)sc.EnsureControlVisible(current);
         }).CallDeferred();
-        RuleAB(_stack);
-        TextCell(_stack,ScaleCaption,14,Muted);
+        if(ScaleCaption is {} caption){
+            RuleAB(_stack);
+            TextCell(_stack,caption,14,Muted);
+        }
         _reveal=false;
     }
     private Button FightPick(Node into,Fight f,bool selected)
     {
-        var b=Pick(into,"",()=>{if(_floor!=f.Floor)ResetBattle(f.Floor);},selected,tip:Hint(f));
+        var b=Pick(into,"",()=>{
+            if(_floor!=f.Floor)ResetBattle(f.Floor);
+        },selected,tip:Hint(f));
         b.AccessibilityName=$"第 {f.Floor} 层 {f.Name}";
         b.MouseDefaultCursorShape=Control.CursorShape.PointingHand;
         var bg=selected?AmberShade:Inner;
@@ -345,16 +401,7 @@ internal sealed partial class ReviewView
         Pick(line,"→",()=>ResetBattle(fights[at+1].Floor),disabled:at==fights.Length-1,tip:"下一场战斗");
         var title=TextCell(line,$"第 {f.Floor} 层   {f.Name}",21,Mark);
         title.TooltipText=Hint(f);
-        foreach(var lens in new[]{Lens.Hands,Lens.Rounds,Lens.Replay})
-            Pick(line,lens switch{Lens.Hands=>"逐手回看",Lens.Rounds=>"回合对比",_=>"AI 重打"},()=>Mode(lens),_lens==lens);
-        var info=Row(_lab,8);
-        Symbol(info,"hp",Red,"实战血量");
-        TextCell(info,$"实战  {Number(f.Start)} → {Number(f.End)}",16,ResultBlue).TooltipText=Hint(f);
-        TextCell(info,"AI 战后  "+(f.Ai.HasValue?Number(f.Ai):f.State),16,AiPurple).TooltipText=Hint(f);
-        TextCell(info,"血量差  "+Signed(f.Gap,""),16,Tint(f.Gap)).TooltipText="实战战后血量减 AI 整场重打战后血量。双方可能使用不同药水。";
-        if(Tight)info=Row(_lab,8);
-        var chance=TextCell(info,$"胜率  {Percent(f.Node.ReviewBefore)} → {Percent(f.Node.Pwin)}",16,Ink,right:!Tight);
-        chance.SizeFlagsStretchRatio=1.45f;chance.TooltipText=Hint(f);
-        TextCell(info,WinText(f.Win)+" 个百分点",15,Tint(f.Win),129,true);
+        BattleSummary(DetailWidth >= 975 ? line : Row(_lab, 6), f);
+        ComparisonControls(line);
     }
 }

@@ -110,6 +110,8 @@ def load(path: Path, run: dict) -> dict[int, list[dict]]:
                     entry["won"] = True
             elif kind == "action":
                 entry["actions"].append(rec)
+            elif kind == "relic_bar":
+                entry.setdefault("relic_frames", []).append(rec)
 
     by_floor: dict[int, list[dict]] = {}
     for attempt_id in order:
@@ -128,3 +130,37 @@ def final_attempt(attempts: list[dict]) -> dict | None:
     if not attempts:
         return None
     return attempts[-1]
+
+
+def confirmed_death(run: dict, by_floor: dict[int, list[dict]]) -> dict | None:
+    """Require both the official defeat and the matching final combat's explicit end."""
+    if (run.get("win") is not False or run.get("was_abandoned") is not False
+            or len(run.get("players") or []) != 1):
+        return None
+    acts = run.get("map_point_history") or []
+    killer = run.get("killed_by_encounter")
+    if not acts or not acts[-1] or not isinstance(killer, str) or not killer.startswith("ENCOUNTER."):
+        return None
+    last = acts[-1][-1]
+    rooms, stats = last.get("rooms") or [], last.get("player_stats") or []
+    if (not rooms or rooms[-1].get("model_id") != killer or len(stats) != 1
+            or type(stats[0].get("current_hp")) is not int or stats[0]["current_hp"] != 0):
+        return None
+
+    floor = sum(map(len, acts))
+    attempt = final_attempt(by_floor.get(floor, []))
+    if not attempt or attempt.get("won"):
+        return None
+    end = attempt.get("end") or {}
+    # A missing end also leaves attempt["won"] false. The recorder uses -1 for unknown HP.
+    if end.get("won") is not False or type(end.get("hp")) is not int or end["hp"] != 0:
+        return None
+    seed, start = run.get("seed"), run.get("start_time")
+    if not seed or type(start) is not int or start <= 0:
+        return None
+    for record in (attempt.get("begin") or {}, end):
+        if (record.get("seed") != seed or record.get("start") != start
+                or record.get("act") != len(acts) - 1 or record.get("floor") != floor
+                or record.get("attempt") != attempt["attempt"]):
+            return None
+    return attempt

@@ -10,13 +10,15 @@ import json
 import math
 import os
 import re
-import reward_actions
 import struct
 import subprocess
 import sys
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
+
+import combat_actions
+import reward_actions
 
 HERE = Path(__file__).resolve().parent
 LOCAL = Path(os.environ.get("LOCALAPPDATA", Path.home()))
@@ -503,7 +505,7 @@ def action_label(frame, idx, schema, vocab, names=None):
 @lru_cache(maxsize=2)
 def game_choice_titles(game):
     paths = {f"localization/zhs/{category}s.json": category
-             for category in ("card", "relic", "potion", "monster", "encounter", "event", "enchantment", "power", "intent")}
+             for category in ("card", "relic", "potion", "monster", "encounter", "event", "enchantment", "affliction", "power", "intent")}
     titles = {}
     try:
         with (game / "SlayTheSpire2.pck").open("rb") as stream:
@@ -534,7 +536,7 @@ def game_choice_titles(game):
 def official_label_pattern(game):
     data = {}
     for kind, category in game_choice_titles(game).items():
-        if kind in ("power", "intent"):
+        if kind in ("power", "intent", "affliction"):
             continue
         for asset, title in category.items():
             if "." not in asset:
@@ -789,6 +791,86 @@ def reward_previews(trace, schema):
     return previews
 
 
+def combat_inventory(frame, schema, vocab, names, seat):
+    """One seat's public decision frame. Never use a simulator snapshot or hidden draw order."""
+    s, c, r = schema.SeatCol, schema.CardCol, schema.RelicCol
+    if seat is None or int(seat[s.PRIVATE_VISIBLE]) != 1 or vocab is None:
+        return None
+    viewer = int(seat[s.SEAT])
+
+    def key(category, value):
+        try:
+            return vocab.name(category, int(value)) if int(value) >= 2 else ""
+        except (KeyError, IndexError):
+            return ""
+
+    def modifier(row, category, id_col, amount_col):
+        if not row[id_col]:
+            return None
+        name = key(category, row[id_col])
+        return dict(id=name, name=model_title(names, category, name) if name else "未识别",
+                    amount=int(row[amount_col]))
+
+    relics = []
+    for row in frame.table(schema.Table.RELICS):
+        if row[r.SEAT] != viewer or row[r.ZONE] != schema.ItemZone.OWNED:
+            continue
+        rid = key("relic", row[r.RELIC_ID])
+        flags = int(row[r.FLAGS])
+        relics.append(dict(id=rid, name=model_title(names, "relic", rid) if rid else "未识别的遗物",
+                           pos=int(row[r.POS]), counter=int(row[r.COUNTER]) if row[r.COUNTER] >= 0 else None,
+                           status=key("enum:RelicStatus", row[r.STATUS]),
+                           armed=bool(flags & schema.RelicFlag.TRIGGER_ARMED),
+                           used=bool(flags & schema.RelicFlag.USED_UP), melted=bool(flags & schema.RelicFlag.MELTED)))
+    result = {"relics": sorted(relics, key=lambda item: item["pos"])}
+    result["roomType"] = key("enum:RoomType", frame.gvals[schema.G.ROOM_TYPE])
+    # Extra turns advance the player's turn without advancing the combat round.
+    result["playerTurn"] = int(seat[s.TURN_NUMBER])
+    result["playerPhase"] = key("enum:PlayerTurnPhase", frame.gvals[schema.G.PLAYER_PHASE])
+    # Only already-owned combat cards count, never previews or reward offers.
+    gold_blocked = any(r["id"] == "ECTOPLASM" and not r["melted"] and not r["used"] for r in relics)
+    gold_zones = (schema.Zone.HAND, schema.Zone.PLAY, schema.Zone.DRAW, schema.Zone.DISCARD)
+    result["canGainGold"] = False
+    piles = {schema.Zone.DRAW: ("draw", s.DRAW_COUNT), schema.Zone.DISCARD: ("discard", s.DISCARD_COUNT),
+             schema.Zone.EXHAUST: ("exhaust", s.EXHAUST_COUNT)}
+    for name, _ in piles.values():
+        result[name] = []
+    for row in frame.table(schema.Table.CARDS):
+        zone = int(row[c.ZONE])
+        if row[c.SEAT] != viewer or (zone not in gold_zones and zone not in piles):
+            continue
+        cid = key("card", row[c.CARD_ID])
+        if not gold_blocked and zone in gold_zones and cid == "HAND_OF_GREED":
+            result["canGainGold"] = True
+        if zone not in piles:
+            continue
+        name, _ = piles[zone]
+        flags = int(row[c.COST_FLAGS])
+        # OBS already merges equivalent copies. COUNT is the number of cards, not the number of rows.
+        card = dict(id=cid, name=model_title(names, "card", cid) if cid else "未识别的卡牌",
+                    count=int(row[c.COUNT]), level=int(row[c.UPGRADE_LEVEL]),
+                    cost="X" if flags & schema.CostFlag.COSTS_X else str(int(row[c.ENERGY_COST])))
+        if flags & schema.CostFlag.STAR_VISIBLE:
+            card["stars"] = "X" if flags & schema.CostFlag.STAR_X else str(int(row[c.STAR_COST]))
+        if zone == schema.Zone.DRAW and row[c.POS] >= 0:
+            card["pos"] = int(row[c.POS])
+        if row[c.ENCHANT_ID]:
+            card["enchant"] = modifier(row, "enchantment", c.ENCHANT_ID, c.ENCHANT_AMOUNT)
+        if row[c.AFFLICTION_ID]:
+            card["affliction"] = modifier(row, "affliction", c.AFFLICTION_ID, c.AFFLICTION_AMOUNT)
+        result[name].append(card)
+    for name, count_col in piles.values():
+        cards, total = result[name], int(seat[count_col])
+        known = [item["pos"] for item in cards if "pos" in item]
+        if (total < 0 or any(item["count"] < 1 or ("pos" in item and item["count"] != 1) for item in cards)
+                or sum(item["count"] for item in cards) != total or len(set(known)) != len(known)
+                or any(pos >= total for pos in known)):
+            result[name] = None  # Never present a partial pile as complete or empty.
+        else:
+            cards.sort(key=lambda item: (item.get("pos", total), item["name"], -item["level"], item["id"]))
+    return result
+
+
 def combat_context(frame, schema, vocab, names, seat):
     """Visible combat state from this exact pre-action frame, never a replay forecast."""
     creatures = frame.table(schema.Table.CREATURES)
@@ -871,6 +953,7 @@ def hand_stars(seat, schema):
 
 def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None,
                 ledger=None, ledger_vocab=None, route_picks=None, prepared=None):
+    from combat_ledger import observed_input
     from choice_flow import resolve_choices
     from route_branches import landing_action, route_choices
 
@@ -998,9 +1081,17 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     str(frame.vocab_hash).encode("ascii") + b":" + payload[schema.GLOBAL_OFFSET:]
                 ).hexdigest()
             if game[schema.G.IN_COMBAT]:
+                index = 0 if automatic and frame.n_actions == 1 else chosen
+                mark["_observed_input"] = observed_input(frame, index, schema, vocab)
+                if kind == "CARDSELECT":
+                    g = schema.G
+                    mark["_picker"] = tuple(int(game[k]) for k in (
+                        g.KIND_SUB, g.PROMPT_KEY, g.PROMPT_SOURCE_CAT, g.PROMPT_SOURCE_ID, g.SEL_MIN, g.SEL_MAX))
+                    mark["_selected_count"] = int(game[g.SEL_COUNT])
                 if identical_card:
                     mark["identical_card"] = True
                 context.update(combat_context(frame, schema, vocab, names, seat))
+                context["inventory"] = combat_inventory(frame, schema, vocab, names, seat)
                 if expected == "REGENT":
                     context["stars"] = hand_stars(seat, schema)
                 mark["encounter"] = "、".join(dict.fromkeys(
@@ -1125,6 +1216,8 @@ def review_path(rows):
         attempt = list(group)
         first = attempt[0]
         continuity = session
+        if first.get("reloaded") and retained:
+            continuity = retained[-1]["continuity"]
         if retained:
             previous = retained[-1]
             fingerprint = first.get("state_fingerprint")
@@ -1187,6 +1280,7 @@ def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None,
     warnings = []
     rows = []
     ledger = reward_actions.load(OUTPUT / "reward-actions.jsonl", run)
+    backend = None
     if sessions:
         try:
             backend = SpireNetBackend(mod, advisor / "models")
@@ -1198,15 +1292,16 @@ def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None,
                 pass
             rows, warnings = process_frames(sessions, backend, advisor, name, progress,
                                             ledger=ledger, ledger_vocab=ledger_vocab)
-            import combat_steps
-            rows = combat_steps.complete(run, rows, warnings, mod, advisor, sessions, name, progress,
-                                         backend=backend)
         except Exception as exc:
             warnings.append(f"录制存在，无法启动分析后端（{type(exc).__name__}: {exc}）。")
     else:
         warnings.append("这局没有匹配的决策录制。")
+    import combat_steps
+    combat_log = combat_steps.load_ledger(run, warnings)
+    rows = combat_steps.complete(run, rows, warnings, mod, advisor, sessions, name, progress,
+                                 backend=backend, ledger=combat_log)
     return assemble_report(run, run_path, history, sessions, rows, warnings,
-                           ledger.labels(game_choice_titles(mod.parent.parent) if mod else {}))
+                           ledger.labels(game_choice_titles(mod.parent.parent) if mod else {}), combat_log=combat_log)
 
 
 def alternative_warning(points, finished_sources=None):
@@ -1227,10 +1322,62 @@ def alternative_warning(points, finished_sources=None):
     return ""
 
 
-def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log=(), *, finished_sources=None):
+def _settle_death(visible, attempt):
+    """Bind the terminal outcome after rollback, without fabricating an Advisor decision."""
+    if not attempt or not visible or not attempt["actions"]:
+        return None
+    tail, action, end = visible[-1], attempt["actions"][-1], attempt["end"]
+    hand = tail
+    # A recorded zero-HP boundary may already follow the last committed action.
+    if not tail["combat"]:
+        if len(visible) < 2 or tail["floor"] != attempt["floor"] or tail["hp"] != 0:
+            return None
+        hand = visible[-2]
+        if tail["session"] != hand["session"] or tail["won"] != hand["won"]:
+            return None
+    if (not hand["combat"] or hand["floor"] != attempt["floor"]
+            or hand.get("combat_attempt") != attempt["attempt"]
+            or hand.get("combat_seq") != len(attempt["actions"])):
+        return None
+    # A known defeat does not make an unverified or missing last input comparable.
+    if (hand.get("chosen") and not hand.get("incomplete_group") and hand.get("pwin") is not None
+            and action.get("seq") == hand["combat_seq"] and action.get("attempt") == attempt["attempt"]
+            and hand["session"] == action.get("session") == end.get("session")
+            and end.get("serial") is not None and end["serial"] in (action.get("serial"), tail.get("serial"))):
+        hand.update(action_after_hp=0, action_after_pwin=0.0)
+    return hand["id"]
+
+
+def _logged_fight(attempts, encounters, death):
+    """A fight can end before the player has any input. Keep it out of the decision list."""
+    att = combat_actions.final_attempt(attempts)
+    fl = att["floor"]
+    names = encounters.get(fl, [])
+    name = names[0] if names else f"第 {fl} 层战斗"
+    label = f"战斗 · {name}" + (" · 死亡" if att is death else "")
+    win = 0.0 if att is death else None
+    source = f"combat-ledger-{fl}"
+    return {
+        "id": source, "floor": fl, "stage": label if att is death else name, "review_label": label,
+        "encounter": name, "review_kind": "fight", "review_category": "fight", "review_source": source,
+        "combat": True, "round": max((int(a.get("round") or 0) for a in att["actions"]), default=1),
+        "won": int(att["won"]), "continuity": "", "model": "", "pwin": win, "reloaded": len(attempts) > 1,
+        "battle": {
+            "id": source, "floor": fl, "start_hp": att["begin"].get("hp"),
+            "actual": (att.get("end") or {}).get("hp"), "actual_win": win, "potions_used": [],
+        },
+        "choice_results": [], "effects": [], "shop_purchases": [],
+    }
+
+
+def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log=(), *,
+                    finished_sources=None, combat_log=None):
     from review_nodes import timeline as review_timeline
 
     warnings = list(warnings)
+    if combat_log is None:
+        import combat_steps
+        combat_log = combat_steps.load_ledger(run, warnings)
     rows = [dict(row) for row in rows]
     player = next(iter(run.get("players") or []), {})
     name = char_key(player.get("character"))
@@ -1249,59 +1396,30 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
         names = encounters.get(row["floor"], [])
         if row["combat"] and len(names) == 1:
             row["encounter"] = names[0]
-    points, battles = review_timeline(visible_steps(rows), history)
-    if not points:
-        import combat_actions as _ca
-        by_floor = _ca.load(OUTPUT / "combat-actions.jsonl", run)
-        if by_floor:
-            for fl in sorted(by_floor):
-                att = _ca.final_attempt(by_floor[fl])
-                if att is None:
-                    continue
-                begin = att.get("begin") or {}
-                end = att.get("end") or {}
-                enc_list = encounters.get(fl, [])
-                enc_name = enc_list[0] if enc_list else f"第 {fl} 层战斗"
-                hp_start = begin.get("hp")
-                hp_end = end.get("hp")
-                rounds = max((int(a.get("round") or 0) for a in att.get("actions") or ()), default=1)
-                points.append({
-                    "id": f"combat-ledger-{fl}",
-                    "floor": fl,
-                    "stage": enc_name,
-                    "review_label": f"战斗 · {enc_name}",
-                    "encounter": enc_name,
-                    "review_kind": "fight",
-                    "review_category": "fight",
-                    "review_source": f"combat-ledger-{fl}",
-                    "combat": True,
-                    "round": rounds,
-                    "won": 1 if att.get("won") else 0,
-                    "continuity": "",
-                    "model": "",
-                    "pwin": None,
-                    "reloaded": len(by_floor[fl]) > 1,
-                    "battle": {
-                        "id": f"combat-ledger-{fl}",
-                        "floor": fl,
-                        "start_hp": hp_start,
-                        "actual": hp_end,
-                        "potions_used": [],
-                    },
-                    "choice_results": [],
-                    "effects": [],
-                    "shop_purchases": [],
-                })
-            if "这局没有匹配的决策录制。" in warnings:
-                warnings.remove("这局没有匹配的决策录制。")
-            warnings.insert(0, f"未开启 Advisor 静默录制，已从战斗录制载入 {len(points)} 场战斗（可直接运行模型重打与逐回合分歧分析）。")
+    visible = visible_steps(rows)
+    death = combat_actions.confirmed_death(run, combat_log)
+    death_id = _settle_death(visible, death)
+    points, battles = review_timeline(visible, history, death_id=death_id)
+    if not points and combat_log:
+        points = [_logged_fight(attempts, encounters, death)
+                  for _, attempts in sorted(combat_log.items()) if attempts]
+        battles = [p["battle"] for p in points]
+        if "这局没有匹配的决策录制。" in warnings:
+            warnings.remove("这局没有匹配的决策录制。")
+        warnings.insert(0, f"未开启 Advisor 静默录制，已从战斗录制载入 {len(points)} 场战斗（可直接运行模型重打与逐回合分歧分析）。")
+    elif death and not death["actions"] and not any(b["floor"] == death["floor"] for b in battles):
+        point = _logged_fight(combat_log[death["floor"]], encounters, death)
+        points.append(point)
+        battles.append(point["battle"])
     for row in (*points, *rows):
         if row.get("review_kind") != "choice":
             row.pop("comparison", None)
             row.pop("conservative_loss", None)
         for internal in ("deck_state", "relic_state", "potion_state", "used_potion", "actual_win", "estimates",
-                         "ai_action", "_unmatched_result", "_chosen_index"):
+                         "ai_action", "_unmatched_result", "_chosen_index", "_observed_input",
+                         "_picker", "_selected_count"):
             row.pop(internal, None)
+    restarted.extend(r["floor"] for r in rows if r.get("reloaded"))
     if restarted:
         floors = "、".join(map(str, dict.fromkeys(restarted)))
         warnings.insert(0, f"第 {floors} 层战斗读档重打，已按最后一次计入。")
@@ -1320,6 +1438,8 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
         history=history, decisions=rows, battles=battles, warnings=warnings, rewards=reward_log,
         live_results=sum(bool(row.get("live_result")) for row in rows),
         reconstructed_steps=sum(bool(row.get("reconstructed")) for row in rows),
+        combat_actions=sum("combat_seq" in row for row in rows),
+        unvalued_actions=sum(row.get("observation") == "action_only" for row in rows),
         model=sorted({row["model"] for row in rows if row["model"]}),
         sessions=[folder.name for folder in sessions],
     )

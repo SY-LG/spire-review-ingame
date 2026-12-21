@@ -128,8 +128,10 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     vocab = recording.vocab()
     if replay is not None:
         replay.ledger = ledger
+    import combat_steps
     logs = review.picked_actions(advisor, sessions)
     errors = []
+    combat_log = combat_steps.load_ledger(run, errors)
     rows = {}
     groups = {}
     route_picks = {}
@@ -154,12 +156,13 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     def report(complete=False):
         decisions = list(rows.values())
         if complete:
-            import combat_steps
             decisions = combat_steps.complete(run, decisions, errors, mod, advisor, sessions, character, progress,
                                                backend=backend, desktop=desktop, replay_dir=replay_dir,
-                                               check=check_cancelled)
+                                               check=check_cancelled, ledger=combat_log)
+        else:
+            decisions = combat_steps.preview(combat_log, decisions, mod)
         result = review.assemble_report(run, run_path, history, sessions, decisions, errors, reward_log,
-                                        finished_sources=None if complete else finished_sources)
+                                        finished_sources=None if complete else finished_sources, combat_log=combat_log)
         if complete and replay is not None:
             if not replay.client.failed:
                 result["room_replay_revision"] = room_replay.REVISION

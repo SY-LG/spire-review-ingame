@@ -84,6 +84,55 @@ class BurstTest(unittest.TestCase):
             self.assertEqual(self.replay.call_args.kwargs["flags"], 7)
             self.assertTrue(self.replay.call_args.kwargs["capture_frames"])
 
+    def _unobserved_opening(self):
+        self.first.unlink()
+        self.log.write_text("")
+        for a in self.actions[:3]:
+            a.update(serial=0, session="abandoned")
+        self.baseline["frameDigests"] = [dict(serial=7, session="s", seq=4,
+            bodySha=hashlib.sha256(self.raw[3][64:]).hexdigest())]
+
+    def test_opening_uses_later_scan_for_verification_only(self):
+        self._unobserved_opening()
+        for seq in (1, 2, 3):
+            records, expected = self.call(seq=seq, serial=7)
+            self.assertEqual(records, [dict(raw=self.raw[i], chosen=i) for i in range(seq - 1)])
+            self.assertEqual(expected, hashlib.sha256(self.raw[seq - 1][64:]).hexdigest())
+        self.assertEqual(self.replay.call_args.kwargs["flags"], 7)
+        self.forced[0] = Verb.PLAY_CARD
+        self.assertEqual(self.call(seq=3, serial=7)[0], [dict(raw=self.raw[1], chosen=1)])
+        with self.assertRaisesRegex(ValueError, "唯一"):
+            self.call(seq=1, serial=7)
+
+    def test_opening_rejects_wrong_boundary_stale_history_and_missing_proof(self):
+        self._unobserved_opening()
+        for change in [dict(serial=6), dict(session="abandoned"), dict(attempt_id="old")]:
+            with self.assertRaises(ValueError):
+                self.call(**dict(dict(seq=1, serial=7), **change))
+        with patch.dict(self.actions[3], serial=0), self.assertRaisesRegex(ValueError, "没有可核对"):
+            self.call(seq=2, serial=7)
+        with patch.dict(self.actions[1], verb="choice_result"), self.assertRaisesRegex(ValueError, "选牌"):
+            self.call(seq=2, serial=7)
+        with patch.object(bridge, "_extract_event_choice_keys", return_value=["FIGHT"]), self.assertRaisesRegex(
+                ValueError, "事件"):
+            self.call(seq=1, serial=7)
+        self.first.write_bytes(self.raw[1])
+        with self.assertRaisesRegex(ValueError, "已有战斗"):
+            self.call(seq=1, serial=7)
+        self.client.assert_not_called()
+        self.first.unlink()
+        self.next.write_bytes(self.raw[2])
+        with self.assertRaises(ValueError):
+            self.call(seq=1, serial=7)
+
+    def test_missing_inputs_between_observations_replay_from_the_last_scan(self):
+        for action in self.actions[1:3]:
+            action.update(serial=0, session="")
+        self.assertEqual(self.call(seq=3)[0], [dict(raw=self.raw[i], chosen=i) for i in (0, 1)])
+        self.next.write_bytes(self.raw[2])
+        with self.assertRaisesRegex(ValueError, "前后的局面"):
+            self.call(seq=2)
+
     def test_invalid_location_or_missing_decision_does_not_launch_host(self):
         for change in (dict(attempt_id="other"), dict(floor=4), dict(session="other"), dict(serial=7),
                        dict(seq=1), dict(seq=4), dict(seq=5), dict(flags=None)):

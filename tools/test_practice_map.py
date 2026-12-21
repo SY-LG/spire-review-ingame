@@ -32,7 +32,8 @@ class MapBackend(Backend):
         return self
 
     def name(self, category, key):
-        return {1: "SMITH", 2: "CARD_A", 3: "CARD_B", 4: "RELIC_A", 5: "POTION_A"}[key]
+        return {1: "SMITH", 2: "CARD_A", 3: "CARD_B", 4: "RELIC_A", 5: "POTION_A",
+                6: "COOK", 7: "HEAL", 8: "Active", 9: "Normal"}[key]
 
 
 class PracticeMapTests(unittest.TestCase):
@@ -174,7 +175,7 @@ class PracticeMapTests(unittest.TestCase):
         c = s.CardCol
         for rec, card in [(first, 3), (final, 2)]:
             rec[3].gvals[s.G.SEL_COUNT] = 1
-            table(rec[3], s.Table.CARDS, {c.ZONE: s.Zone.CHOICE, c.CARD_ID: card, c.SEL_COUNT: 1})
+            table(rec[3], s.Table.CARDS, {c.ZONE: s.Zone.CHOICE, c.CARD_ID: card, c.SEL_COUNT: 1, c.COUNT: 1})
         pick = practice_routes.confirmed_cards([first, final], 1, 4, s, self.backend)
         self.assertEqual(pick["subLabel"], "CARD_A")
         table(before, s.Table.SEATS, {s.SeatCol.DECK_COUNT: 2})
@@ -184,6 +185,70 @@ class PracticeMapTests(unittest.TestCase):
         table(self.frame, s.Table.CARDS, *[{c.ZONE: s.Zone.DECK, c.CARD_ID: 2, c.COUNT: 1, c.UPGRADE_LEVEL: i}
                                           for i in (0, 1)])
         self.assertEqual(practice_routes.rest_step(before, 0, self.frame, pick, s, self.backend)["label"], "SMITH")
+
+    def test_mid_rest_replays_only_completed_options_and_checks_target(self):
+        self.records = [record(21 + i, "REST", label, floor=2) for i, label in enumerate(["a", "b", "c"])]
+        a, o = s.ActionCol, s.OptionCol
+        for rec, key in zip(self.records, [7, 7, 1]):
+            frame = rec[3]
+            table(frame, s.Table.OPTIONS, {o.KEY_ID: key})
+            table(frame, s.Table.ACTIONS, {a.VERB: s.Verb.CHOOSE_OPTION, a.SRC_TABLE: s.Table.OPTIONS},
+                  {a.VERB: s.Verb.PROCEED})
+        self.frame = self.records[-1][3]
+        first = self.records[0][3]
+        first.relic_digest = "d" * 64
+        table(first, s.Table.SEATS, {s.SeatCol.DECK_COUNT: 1, s.SeatCol.HP: 12})
+        table(first, s.Table.CARDS, {s.CardCol.ZONE: s.Zone.DECK, s.CardCol.CARD_ID: 3, s.CardCol.COUNT: 1})
+        r = s.RelicCol
+        relic = {r.ZONE: s.ItemZone.OWNED, r.RELIC_ID: 4, r.POS: 0, r.COUNTER: 3, r.STATUS: 8}
+        table(first, s.Table.RELICS, relic)
+        table(self.frame, s.Table.RELICS, {**relic, r.STATUS: 9})
+        table(self.frame, s.Table.SEATS, {s.SeatCol.DECK_COUNT: 1, s.SeatCol.HP: 54})
+        table(self.frame, s.Table.CARDS, {s.CardCol.ZONE: s.Zone.DECK, s.CardCol.CARD_ID: 3, s.CardCol.COUNT: 1})
+        stats = dict(rest_site_choices=["HEAL", "HEAL", "SMITH"])
+        with mock.patch.object(practice_routes, "floor_stats", return_value=stats):
+            result = self.launch(review_category="rest")
+            self.assertTrue(result["ok"], result)
+            self.assertFalse(result["openMap"] or result["postRoom"])
+            self.assertEqual(Path(result["checkpointPath"]), self.entry)
+            self.assertEqual([step["label"] for step in result["roomPrefixSteps"]], ["HEAL", "HEAL"])
+            entry = result["roomPrefixSteps"][0]["restEntry"]
+            self.assertEqual(entry["relicDigest"], first.relic_digest)
+            self.assertEqual(entry["hp"], 12)
+            self.assertEqual(entry["counterStates"], [dict(id="RELIC_A", counter=3, pos=0, status="Active")])
+            self.assertNotIn("restEntry", result["roomPrefixSteps"][1])
+            for flag in (s.RelicFlag.MELTED, s.RelicFlag.USED_UP):
+                first.table(s.Table.RELICS)[0, r.FLAGS] = flag
+                self.assertFalse(practice_routes.entry_counters(first, s, self.backend))
+            state = result["expectedState"]
+            self.assertEqual(state["restBodySha"], hashlib.sha256(self.frame.payload[s.GLOBAL_OFFSET:]).hexdigest())
+            self.assertEqual((state["restOptions"], state["restCanProceed"], state["hp"]), (["SMITH"], True, 54))
+            self.assertEqual(state["deck"], [dict(id="CARD_B", upgrade=0)])
+            stats["rest_site_choices"][0] = "COOK"
+            self.assertFalse(self.launch()["ok"])
+            stats["rest_site_choices"][0] = "HEAL"
+            self.records.pop(1)
+            self.assertFalse(self.launch()["ok"])
+
+    def test_cooking_two_identical_copies_requires_count_and_exact_removal(self):
+        start = record(1, "REST", "menu")[3]
+        confirm = record(2, "CARDSELECT", "done", "CONFIRM_SELECTION")
+        c = s.CardCol
+        table(start, s.Table.OPTIONS, {s.OptionCol.KEY_ID: 6})
+        table(start, s.Table.SEATS, {s.SeatCol.DECK_COUNT: 4})
+        table(start, s.Table.CARDS, {c.ZONE: s.Zone.DECK, c.CARD_ID: 2, c.COUNT: 4})
+        confirm[3].gvals[s.G.SEL_COUNT] = 2
+        marked = table(confirm[3], s.Table.CARDS, {c.ZONE: s.Zone.CHOICE, c.CARD_ID: 2, c.COUNT: 4, c.SEL_COUNT: 2})
+        pick = practice_routes.confirmed_cards([confirm], 1, 3, s, self.backend)
+        self.assertEqual(pick["cards"], [dict(id="CARD_A", upgrade=0)] * 2)
+        self.assertEqual(practice_routes.rest_step(start, 0, self.frame, pick, s, self.backend)["label"], "COOK")
+        self.frame.table(s.Table.CARDS)[0, c.CARD_ID] = 3
+        with self.assertRaises(ValueError):
+            practice_routes.rest_step(start, 0, self.frame, pick, s, self.backend)
+        for count, selected in ((1, 2), (4, 1), (4, 3)):
+            marked[0, c.COUNT], marked[0, c.SEL_COUNT] = count, selected
+            with self.assertRaises(ValueError):
+                practice_routes.confirmed_cards([confirm], 1, 3, s, self.backend)
 
     def test_open_chest_on_its_own_cannot_explain_a_missing_relic_claim(self):
         opening = record(1, "EVENT", "chest", "OPEN_CHEST", automatic=True)

@@ -131,15 +131,17 @@ def classify(attempt, anchors, files, decoder, render):
     """Return replacements for one final combat attempt. Do not modify source rows."""
     begin, end = attempt.get("begin") or {}, attempt.get("end") or {}
     # On reload, combat_begin can precede the first poll of the new session.
-    # Only use frames from the session shared by every input and combat_end.
+    # A zero serial has no observation and may still carry the previous session.
+    # Validate the remaining observations against the current combat's session.
     session = end.get("session")
+    lower = begin.get("serial", 0) if begin.get("session") == session else 0
     if (not begin or not session or not attempt["actions"]
-            or any(a.get("session") != session or a.get("seq") != seq or a.get("floor") != attempt["floor"]
-                   or not begin["serial"] < a["serial"] <= end["serial"]
+            or any(a.get("seq") != seq or a.get("floor") != attempt["floor"]
+                   or (a.get("serial") and (a.get("session") != session or not lower < a["serial"] <= end["serial"]))
                    for seq, a in enumerate(attempt["actions"], 1))):
         return {}
     rows = {n: r for (se, n), r in anchors.items() if se == session and r["floor"] == attempt["floor"]
-            and begin["serial"] < n <= end["serial"] and (se, n) in files}
+            and lower < n <= end["serial"] and (se, n) in files}
     occupied = {a["serial"] for a in attempt["actions"]}
     edits = {}
 

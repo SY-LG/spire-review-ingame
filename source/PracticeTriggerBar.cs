@@ -12,7 +12,7 @@ internal sealed class PracticeTriggerBar
 {
     private readonly string _python;
     private readonly string _bridge;
-    private readonly Action _closeOverlay;
+    private readonly Func<Action> _preparePractice;
     private readonly VBoxContainer _root;
     private readonly Button _launchBtn;
     private readonly Button _exactStepBtn;
@@ -25,6 +25,7 @@ internal sealed class PracticeTriggerBar
     private bool _openShop;
     private int _turn = 1;
     private int _targetSeq;
+    private string _attemptId = "";
     private bool _cardSelection;
     private string _advisorSession = "";
     private long _advisorSerial;
@@ -39,7 +40,7 @@ internal sealed class PracticeTriggerBar
         VBoxContainer parent,
         string bridgePath,
         string pythonPath,
-        Action closeOverlay,
+        Func<Action> preparePractice,
         Func<string, Button> makeButton,
         Func<string, int, Color, bool, Label> makeLabel,
         Color gold,
@@ -48,7 +49,7 @@ internal sealed class PracticeTriggerBar
     {
         _bridge = bridgePath;
         _python = pythonPath;
-        _closeOverlay = closeOverlay;
+        _preparePractice = preparePractice;
 
         _root = new VBoxContainer { Visible = false };
         _root.AddThemeConstantOverride("separation", 5);
@@ -99,8 +100,10 @@ internal sealed class PracticeTriggerBar
 
         _kind = isCombat ? "combat" : "room";
         _turn = Math.Max(1, pos.Round);
-        _targetSeq = isCombatStepTab ? pos.CombatSequence.GetValueOrDefault() : 0;
         _cardSelection = isCombatStepTab && pos.Kind == "CARDSELECT";
+        // A committed choice is logged at confirmation. Start practice at the opening pick.
+        _targetSeq = isCombatStepTab && !_cardSelection ? pos.CombatSequence.GetValueOrDefault() : 0;
+        _attemptId = _targetSeq > 0 ? pos.CombatAttempt : "";
         _reviewSource = !string.IsNullOrEmpty(pos.ReviewSource) ? pos.ReviewSource : pos.Id;
         _reviewCategory = pos.ReviewCategory;
         (_advisorSession, _advisorSerial) = ParseSessionSerial(pos.Session, _reviewSource);
@@ -127,8 +130,14 @@ internal sealed class PracticeTriggerBar
             : isRoute ? "从选路前重打（练习分支）"
             : (_postRoom ? "从战后重打（练习分支）" : "从此处重打（练习分支）");
         _exactStepBtn.Text = _cardSelection ? "从本次选牌开始重打" : "从此手之前重打";
-        _exactStepBtn.Visible = isCombat && isCombatStepTab && !string.IsNullOrEmpty(_advisorSession) && _advisorSerial > 0
-            && !pos.QueuedExecution && !(pos.Automatic && pos.Verb == "END_TURN")
+        // A forced SELECT_CARD has no decision. A forced CONFIRM_SELECTION
+        // can still rewind to a real choice at the start of the prompt.
+        bool forced = pos.Automatic && (pos.Verb == "END_TURN" || (_cardSelection && pos.Verb == "SELECT_CARD"));
+        bool recorded = !string.IsNullOrEmpty(_advisorSession) && _advisorSerial > 0;
+        bool replayOnly = pos.Kind == "COMBAT" && pos.Reconstructed && pos.Serial == 0 && _advisorSerial == 0
+            && _targetSeq > 0 && !string.IsNullOrEmpty(_attemptId);
+        _exactStepBtn.Visible = isCombat && isCombatStepTab && (recorded || replayOnly)
+            && !pos.QueuedExecution && !forced
             && (!pos.Reconstructed || _targetSeq > 0);
 
         var nextKey = $"{_runPath}|{floor}|{isCombat}|{isCombatStepTab}|{_turn}|{_targetSeq}|{_reviewSource}|{_reviewCategory}|{reviewKind}|{stage}|{label}";
@@ -175,10 +184,12 @@ internal sealed class PracticeTriggerBar
         bool can = PracticeSandbox.CanLaunch(out var reason);
         _launchBtn.Disabled = !can;
         _exactStepBtn.Disabled = !can;
-        _status.AddThemeColorOverride("font_color", can ? new Color(0.68f, 0.72f, 0.76f) : new Color(0.95f, 0.52f, 0.44f));
-        _status.Text = can
-            ? "独立临时存档运行，不影响正式存档、云存档与历史战绩。"
-            : reason;
+        _status.Visible = !can;
+        if (!can)
+        {
+            _status.AddThemeColorOverride("font_color", new Color(0.95f, 0.52f, 0.44f));
+            _status.Text = reason;
+        }
     }
 
     private async void Launch(bool exactStep)
@@ -189,6 +200,7 @@ internal sealed class PracticeTriggerBar
         _hasStickyError = false;
         _launchBtn.Disabled = true;
         _exactStepBtn.Disabled = true;
+        _status.Visible = true;
         _status.AddThemeColorOverride("font_color", new Color(0.95f, 0.85f, 0.56f));
         _status.Text = "正在定位回档起点…";
         try
@@ -204,12 +216,13 @@ internal sealed class PracticeTriggerBar
                 turn: _turn,
                 step: 0,
                 targetSeq: exactStep ? _targetSeq : 0,
-                advisorSession: exactStep ? _advisorSession : "",
+                attemptId: exactStep ? _attemptId : "",
+                advisorSession: exactStep && _advisorSerial > 0 ? _advisorSession : "",
                 advisorSerial: exactStep ? _advisorSerial : 0,
                 reviewSource: _kind == "room" ? _reviewSource : "",
                 reviewCategory: _reviewCategory,
                 label: exactStep ? _label + (_cardSelection ? " · 选牌开始" : " · 此手前") : _label,
-                closeReviewOverlay: _closeOverlay,
+                closeReviewOverlay: _preparePractice(),
                 onStatus: msg => _status.Text = msg);
             if (!ok)
             {

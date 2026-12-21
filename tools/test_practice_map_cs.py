@@ -32,14 +32,21 @@ var exp = spec.ExpectedState!;
 Check(spec.OpenMap && !spec.OpenShopInventory && !spec.PostRoom &&
       exp.MapX == 2 && exp.MapY == 8, "route can start from room entry");
 exp.VerifyMapChoices([(3, 9), (1, 9)]);
-exp.VerifyMapInventory([("B", 0), ("A", 2), ("B", 0)], ["S", "R"]);
+exp.VerifyRoomInventory([("B", 0), ("A", 2), ("B", 0)], ["S", "R"]);
 Check(true, "exit and inventory order may vary");
 Reject(() => exp.VerifyMapChoices([(3, 9)]), "missing exit");
 Reject(() => exp.VerifyMapChoices([(3, 9), (1, 9), (2, 9)]), "unexpected exit");
 Reject(() => exp.VerifyMapChoices([(3, 9), (1, 8)]), "exit from another row");
-Reject(() => exp.VerifyMapInventory([("A", 2), ("B", 0)], ["R", "S"]), "missing duplicate card");
-Reject(() => exp.VerifyMapInventory([("A", 1), ("B", 0), ("B", 0)], ["R", "S"]), "wrong upgrade");
-Reject(() => exp.VerifyMapInventory([("A", 2), ("B", 0), ("B", 0)], ["R", "T"]), "wrong relic");
+Reject(() => exp.VerifyRoomInventory([("A", 2), ("B", 0)], ["R", "S"]), "missing duplicate card");
+Reject(() => exp.VerifyRoomInventory([("A", 1), ("B", 0), ("B", 0)], ["R", "S"]), "wrong upgrade");
+Reject(() => exp.VerifyRoomInventory([("A", 2), ("B", 0), ("B", 0)], ["R", "T"]), "wrong relic");
+var rest = JsonSerializer.Deserialize<PracticeExpectedState>(
+    """{"restOptions":["HEAL","SMITH"],"restCanProceed":true}""",
+    new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+Check(rest.RestMenuMatches(["SMITH","HEAL"], true), "remaining rest options and proceed");
+Check(!rest.RestMenuMatches(["SMITH","HEAL","COOK"], true), "previously consumed option still available");
+Check(!rest.RestMenuMatches(["SMITH"], true), "missing rest option");
+Check(!rest.RestMenuMatches(["SMITH","HEAL"], false), "cannot leave rest site early");
 
 var chest = new PracticeRoomStep { Kind = "TreasureOpen" };
 chest.VerifyTreasure([]);

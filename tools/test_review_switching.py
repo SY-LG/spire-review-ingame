@@ -161,7 +161,7 @@ class Program {
         File.WriteAllText(run, Guid.NewGuid().ToString());
         var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(run))).ToLowerInvariant();
         var cached = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "SpireReview", "reports", hash + ".json");
+            "SpireReview", "reports", "battle-inventory", hash + ".json");
         Directory.CreateDirectory(Path.GetDirectoryName(cached)!);
         try {
             File.WriteAllText(cached, """{"cache_format":3,"room_replay_revision":17,"saved_at":"2026-12-10","title":"cached", "decisions":[{"pwin":0.5,"model":"test"}]}""");

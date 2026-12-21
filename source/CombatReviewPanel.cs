@@ -21,31 +21,6 @@ internal sealed class CombatReviewPanel : IDisposable
     private static readonly Regex PlaceholderRegex = new(@"\s*#?[A-Za-z]?\{[^}]+\}", RegexOptions.Compiled);
     private static readonly Regex SuffixNumberRegex = new(@"(\s+#\d+)$", RegexOptions.Compiled);
 
-    private static readonly Dictionary<string, string> ReasonLabels = new(StringComparer.Ordinal)
-    {
-        ["hp"] = "血量",
-        ["maxHp"] = "最大血量",
-        ["gold"] = "金币",
-        ["potions"] = "药水",
-        ["relics"] = "遗物状态",
-        ["deck"] = "永久牌组",
-        ["block"] = "格挡",
-        ["energy"] = "能量",
-        ["stars"] = "星辉",
-        ["orbCapacity"] = "充能球栏位",
-        ["orbs"] = "充能球",
-        ["powers"] = "能力/Buff",
-        ["allies"] = "友军",
-        ["enemies"] = "敌人状态/意图",
-        ["drawPile"] = "抽牌堆",
-        ["drawPile_order"] = "抽牌堆顺序",
-        ["hand"] = "手牌",
-        ["discardPile"] = "弃牌堆",
-        ["exhaustPile"] = "消耗堆",
-        ["combat_ended"] = "战斗结束时机",
-        ["combat_outcome"] = "战斗胜负",
-    };
-
     private static readonly Dictionary<string, string> CharacterNames = new(StringComparer.OrdinalIgnoreCase)
     {
         ["IRONCLAD"] = "铁甲战士",
@@ -66,11 +41,14 @@ internal sealed class CombatReviewPanel : IDisposable
     private Task<JsonElement>? _activeTask;
     private int _start;
     public bool Busy => _activeTask is not null;
-    public int BusyFloor => _activeFloor;
     public string Progress => _progressText;
     public event Action<string,int,int,JsonElement,string>? Finished;
     public bool Automatic { get; private set; }
-    private (string path, int floor, int start, bool force)? _priority;
+    public bool AutomaticDiff => Automatic && _start == 0 && _cts is { IsCancellationRequested: false };
+    public bool AutomaticReplay => Automatic && _start > 0 && _cts is { IsCancellationRequested: false };
+    public bool Running(string? path, int floor, int start) =>
+        _cts is { IsCancellationRequested: false } && _activeRunPath == path && _activeFloor == floor && _start == start;
+    private (string path, int floor, int start)? _priority;
     public bool ManualBusy => Busy && (!Automatic || _priority.HasValue);
     public void Stop() { _priority=null; CancelActive(); }
     public void StopAutomatic() { if (Automatic) CancelActive(); }
@@ -79,25 +57,25 @@ internal sealed class CombatReviewPanel : IDisposable
         if (_priority?.path != path) _priority = null;
         if (Busy && _activeRunPath != path) CancelActive();
     }
-    public void Request(string path, int floor, int start, bool refresh, bool automatic = false)
+    public void Request(string path, int floor, int start, bool automatic = false)
     {
         if (string.IsNullOrEmpty(path) || floor <= 0) return;
         if (Busy)
         {
             if (!automatic && Automatic && !_priority.HasValue)
             {
-                if (!refresh && start == 1 && path == _activeRunPath && floor == _activeFloor && !_cts!.IsCancellationRequested)
+                if (Running(path, floor, start))
                     Automatic = false;
                 else
                 {
-                    _priority = (path, floor, start, refresh);
+                    _priority = (path, floor, start);
                     CancelActive();
                 }
             }
             return;
         }
         Automatic = automatic;
-        Launch(path, floor, start, refresh);
+        Launch(path, floor, start);
     }
     private volatile string _progressText = "";
 
@@ -145,11 +123,11 @@ internal sealed class CombatReviewPanel : IDisposable
         if (_priority is {} next)
         {
             _priority = null;
-            Request(next.path, next.floor, next.start, next.force);
+            Request(next.path, next.floor, next.start);
         }
     }
 
-    private void Launch(string runPath, int floor, int start, bool refresh)
+    private void Launch(string runPath, int floor, int start)
     {
         var task = start == 0 ? "combat-diff" : "combat-takeover";
         var fromTurn = Math.Max(1, start);
@@ -161,7 +139,7 @@ internal sealed class CombatReviewPanel : IDisposable
             ? $"正在对第 {floor} 层运行逐回合分歧分析…"
             : $"正在由模型从第 {fromTurn} 回合接管第 {floor} 层战斗…";
         _start = task == "combat-diff" ? 0 : fromTurn;
-        _activeTask = Task.Run(() => ExecuteBridgeTask(task, runPath, floor, fromTurn, token, refresh), token);
+        _activeTask = Task.Run(() => ExecuteBridgeTask(task, runPath, floor, fromTurn, token), token);
     }
 
     private void CancelActive()
@@ -175,7 +153,7 @@ internal sealed class CombatReviewPanel : IDisposable
         string runPath,
         int floor,
         int fromTurn,
-        CancellationToken token, bool refresh)
+        CancellationToken token)
     {
         var scratch = Path.Combine(
             System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),
@@ -214,7 +192,6 @@ internal sealed class CombatReviewPanel : IDisposable
             start.ArgumentList.Add("--output");
             start.ArgumentList.Add(output);
             start.ArgumentList.Add("--desktop-replay");
-            if (refresh) start.ArgumentList.Add("--refresh");
             start.ArgumentList.Add("--cancel");
             start.ArgumentList.Add(cancelFile);
 
@@ -365,8 +342,6 @@ internal sealed class CombatReviewPanel : IDisposable
     /// Resolve monster/character name via native in-game ModelDb (handles multi-segment bosses like
     /// DECIMILLIPEDE_SEGMENT_MIDDLE / BACK that share a base loc key), preserving any " #N" suffix.
     /// </summary>
-    internal static string Reason(string key) => ReasonLabels.GetValueOrDefault(key, key);
-
     private static string ResolveTargetName(string modelId, string fallbackFromBridge)
     {
         string suffix = "";

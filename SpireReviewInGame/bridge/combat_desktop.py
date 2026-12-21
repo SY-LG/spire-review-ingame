@@ -146,6 +146,7 @@ class DesktopCombatReplayClient:
         game_id = f"combat-takeover-{uuid.uuid4().hex[:12]}"
         inherited_prev = combat_replay.install_context(engine, game_id, initial_context)
         req_seq = 0
+        observations = []
         t0 = time.perf_counter()
         self.pipe.send({"cmd": "takeover", "req": req}, STEP_TIMEOUT)
         try:
@@ -179,13 +180,14 @@ class DesktopCombatReplayClient:
                         peek=False,
                     )
                     chosen = _pick_best_action(res)
+                    observations.append((dec["step"], dec["turn"], chosen, raw))
                     pwin = float(res.get("pwin") or 0.0)
                     prob = _action_prob(res, chosen)
                     self.pipe.send({"action": chosen, "pwin": pwin, "prob": prob}, STEP_TIMEOUT)
                     continue
                 if event == "done":
                     dt_ms = (time.perf_counter() - t0) * 1000.0
-                    return msg["data"], dt_ms
+                    return combat_replay.attach_inventories(msg["data"], observations, engine), dt_ms
                 raise RuntimeError(str(msg.get("error") or f"未知战斗重放事件：{event}"))
         finally:
             combat_replay.cleanup_context(engine, game_id)

@@ -121,9 +121,17 @@ def _rest_label(row, floor):
     return clean_choice(row["chosen"])
 
 
-def _finish_fight(before, after, complete, encounter, potions_used):
+def _finish_fight(before, after, complete, encounter, potions_used, *, died=False):
     label = "与" + encounter + "战斗" if encounter else "完成战斗"
+    if died:
+        # No reward frame follows death. Keep the final hand's pre-action state intact.
+        after = dict(after, hp=0, pwin=0.0)
+        complete = True
+        label += " · 死亡"
     point = _point(before, after, label, "fight")
+    if died:
+        # Death is an observed outcome even if the last action had no model estimate.
+        point["review_before"] = before["pwin"]
     estimate = before.get("predicted_hp")
     max_hp = before.get("max_hp")
     point["battle"] = {
@@ -145,7 +153,7 @@ def _route_point(row):
     return point
 
 
-def timeline(rows, history):
+def timeline(rows, history, *, death_id=None):
     points, battles = [], []
     records = {floor["floor"]: floor for floor in history}
     for number, group in groupby(rows, key=lambda row: row["floor"]):
@@ -205,7 +213,8 @@ def timeline(rows, history):
                 index = end if complete else end - 1
                 name = next(encounters, "")
                 potions_used = [step["used_potion"] for step in floor[i:end] if step.get("used_potion")]
-                result = _finish_fight(row, floor[index], complete, name, potions_used)
+                result = _finish_fight(row, floor[index], complete, name, potions_used,
+                                       died=floor[end - 1]["id"] == death_id)
                 anchor(i, "开战 · " + name if name else "开战")
                 summaries.append((index, i, result))
                 battles.append(result["battle"])

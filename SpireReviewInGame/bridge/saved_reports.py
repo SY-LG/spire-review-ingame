@@ -9,13 +9,13 @@ from tempfile import NamedTemporaryFile
 import review
 
 
-FORMAT = 17
+FORMAT = 22
 
 
 def path_for(run):
     with run.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return review.OUTPUT / "reports" / f"{digest}.json"
+    return review.OUTPUT / "reports" / "battle-inventory" / f"{digest}.json"
 
 
 def has_model_estimates(report):

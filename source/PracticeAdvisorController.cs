@@ -320,6 +320,13 @@ internal static class PracticeAdvisorController
         var advisorSerial = spec.AdvisorSerial > 0
             ? spec.AdvisorSerial
             : (spec.Combat?.AdvisorSerial ?? 0);
+        // For unobserved inputs the recorded boundary verifies history only.
+        // The first live request must match the host's target body below.
+        if (spec.Combat is { ReplayBurst: true, ReplayAnchorSerial: > 0 } gap)
+        {
+            advisorSession = gap.ReplayAnchorSession;
+            advisorSerial = gap.ReplayAnchorSerial;
+        }
 
         if (!zeroPrefix && (string.IsNullOrEmpty(advisorSession) || advisorSerial <= 0))
         {
@@ -367,11 +374,12 @@ internal static class PracticeAdvisorController
             return;
         }
 
-        // Selections restart with no cards picked. Reconstructed steps can fall
-        // between two scans. Both need a verified frame for the first live request.
-        var targetBodySha = spec.Combat?.ReplayBurst == true ? res.TargetBodySha : spec.Combat?.ChoiceBodySha ?? "";
-        if (spec.Combat is { ReplayBurst: true } or { BoundaryKind: "PendingChoice" } &&
-            targetBodySha.Length != 64)
+        // Rest menus, empty pickers and inputs between scans all need an
+        // exact observation for the first live request.
+        var targetBodySha = spec.Combat?.ReplayBurst == true ? res.TargetBodySha
+            : spec.Combat?.ChoiceBodySha ?? spec.ExpectedState?.RestBodySha ?? "";
+        if ((spec.Combat is { ReplayBurst: true } or { BoundaryKind: "PendingChoice" } ||
+             spec.ExpectedState?.RestOptions != null) && targetBodySha.Length != 64)
         {
             FireAndForgetReset(host, port, practiceGame);
             FailClosed("Advisor 推理已关闭（无法核对接手局面）", "Missing target observation");

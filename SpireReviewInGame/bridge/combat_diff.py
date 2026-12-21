@@ -214,7 +214,7 @@ def build_cache_identity(
 
 
 def cache_path_for(identity: dict, cache_dir: Path | None = None) -> Path:
-    root = cache_dir or (review.OUTPUT / "combat-cache")
+    root = cache_dir or (review.OUTPUT / "combat-cache" / "battle-inventory")
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     return root / f"{digest}.json"
 

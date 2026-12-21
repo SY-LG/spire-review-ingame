@@ -23,7 +23,8 @@ class ReloadTests(unittest.TestCase):
         result = review.assemble_report({}, Path("test.run"), [], [], [start, end], [])
         self.assertEqual(set(result), {"title", "result", "date", "version", "character", "points",
                                       "history", "decisions", "battles", "warnings", "rewards",
-                                      "live_results", "reconstructed_steps", "model", "sessions"})
+                                      "live_results", "reconstructed_steps", "model", "sessions",
+                                      "combat_actions", "unvalued_actions"})
         with TemporaryDirectory() as directory:
             path = Path(directory) / "report.json"
             saved_reports.save(path, result)

@@ -510,6 +510,28 @@ def cleanup_context(engine, game_id: str) -> None:
             pass
 
 
+def attach_inventories(result, observations, engine):
+    """Join only the model's own pre-action observations, after the host confirms the action log."""
+    if not result.get("ok") or not observations:
+        return result
+    from spire import schema
+    from spire.proto import parse_frame
+
+    actions = [(turn["turn"], action) for turn in result["turns"] for action in turn["actions"]]
+    if len(actions) != len(observations) or len(actions) != result["modelSteps"]:
+        raise ValueError("AI 重打画面数与操作数不符")
+    mod = review.search_game()
+    names = review.game_choice_titles(mod.parent.parent) if mod else {}
+    for index, ((turn, action), (step, observed_turn, chosen, raw)) in enumerate(zip(actions, observations)):
+        if (index, turn, action["row"]) != (step, observed_turn, chosen):
+            raise ValueError("AI 重打画面与操作不符")
+        frame = parse_frame(raw)
+        seats = frame.table(schema.Table.SEATS)
+        seat = seats[0] if len(seats) else None
+        action["inventory"] = review.combat_inventory(frame, schema, engine.model.vocab, names, seat)
+    return result
+
+
 class CombatReplayClient:
     """Persistent stdin/stdout JSON Lines client for SpireHost --combat-replay-serve."""
 
@@ -612,6 +634,7 @@ class CombatReplayClient:
         game_id = f"combat-takeover-{uuid.uuid4().hex[:12]}"
         inherited_prev = install_context(engine, game_id, initial_context)
         req_seq = 0
+        observations = []
         t0 = time.perf_counter()
         self.proc.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
         self.proc.stdin.flush()
@@ -653,6 +676,7 @@ class CombatReplayClient:
                         peek=False,
                     )
                     chosen = _pick_best_action(res)
+                    observations.append((dec["step"], dec["turn"], chosen, raw))
                     pwin = float(res.get("pwin") or 0.0)
                     prob = _action_prob(res, chosen)
                     self.proc.stdin.write(json.dumps({"action": chosen, "pwin": pwin, "prob": prob}) + "\n")
@@ -660,7 +684,8 @@ class CombatReplayClient:
                     continue
                 if line.startswith("@combat-replay "):
                     dt_ms = (time.perf_counter() - t0) * 1000.0
-                    return json.loads(line[len("@combat-replay "):]), dt_ms
+                    result = json.loads(line[len("@combat-replay "):])
+                    return attach_inventories(result, observations, engine), dt_ms
         finally:
             # Clean up isolated game tracker and UXGuard state inside AdvisorEngine
             cleanup_context(engine, game_id)

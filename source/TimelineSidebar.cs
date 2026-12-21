@@ -6,11 +6,10 @@ internal sealed partial class ReviewView
 {
     private const int SidebarWidth=301;
     private Button _collapse=null!;
-    private bool SideList=>!_collapsed && !_showSide;
+    private bool SideList=>(_pile.HasValue || !_collapsed) && !_showSide;
     private float DetailWidth=>_tree.Root.GetVisibleRect().Size.X*.93f-38-
         (_showSide || SideList ? SidebarWidth+16 : 0);
     private bool Tight=>DetailWidth<740;
-    private bool UseRail=>DetailWidth>=1040;
 
     private void MountOverview(HBoxContainer tabs,Control side)
     {
@@ -19,6 +18,7 @@ internal sealed partial class ReviewView
         columns.MoveChild(_overview,side.GetIndex()+1);
         _stack=Vertical(_overview,8);
         _collapse=Pick(tabs,"收起总览",()=>{
+            if(_pile.HasValue){ CloseInventory(); return; }
             _collapsed=!_collapsed;
             _dirty=_reveal=true;
         });
@@ -26,8 +26,8 @@ internal sealed partial class ReviewView
     }
     private void ToggleRunList()
     {
+        CloseInventory();
         _showSide=!_showSide;
-        _collapsed=false;
         _dirty=_reveal=true;
     }
     private void OnOverviewResize()
@@ -43,7 +43,7 @@ internal sealed partial class ReviewView
         _overview.Visible=ready && SideList;
         _collapse.Visible=ready && !_showSide;
         _sideSwitch.Visible=ready;
-        _collapse.Text=_collapsed?"展开总览":"收起总览";
+        _collapse.Text=_pile.HasValue?"收起明细":_collapsed?"展开总览":"收起总览";
         _sideSwitch.Text=_showSide?"返回战斗":"对局列表";
         _runTitle.Visible=ready && DetailWidth>595;
         if(_side.Visible && _selectedRun>=0 && _selectedRun<_runs.ItemCount &&

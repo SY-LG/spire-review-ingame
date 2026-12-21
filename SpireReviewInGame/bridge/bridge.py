@@ -119,7 +119,7 @@ def analyze_run(args, progress):
     if previous is not None:
         # A temporary replay failure must not overwrite a more complete saved timeline.
         verified = {row["id"] for row in previous["decisions"] if row.get("reconstructed")}
-        if verified.difference(row["id"] for row in data["decisions"]):
+        if verified.difference(row["id"] for row in data["decisions"] if row.get("reconstructed")):
             data["warnings"].insert(0, "本次未能验证全部补算步骤，已保留先前保存的报告。")
             return data
     try:
@@ -696,6 +696,7 @@ def main():
             turn=args.from_turn,
             step=args.step,
             target_seq=args.target_seq,
+            attempt_id=args.attempt_id,
             advisor_session=args.advisor_session,
             advisor_serial=args.advisor_serial,
             review_source=args.review_source,

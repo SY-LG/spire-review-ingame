@@ -38,6 +38,23 @@ class ModeGuardTests(unittest.TestCase):
 
 
 class CombatActionLedgerTests(unittest.TestCase):
+    def test_relic_signals_do_not_create_actions_or_cross_attempts(self):
+        common = dict(schema=2, seed="S", start=123, floor=7, session="s")
+        records = [
+            dict(common, type="combat_begin", attempt="a"),
+            dict(common, type="relic_bar", attempt="a", serial=10, events=[dict(id="ANCHOR", pos=0, turn=1)]),
+            dict(common, type="combat_begin", attempt="b", relicStart=dict(entries=[])),
+            dict(common, type="action", attempt="b", serial=15, seq=1),
+            dict(common, type="relic_bar", attempt="b", serial=16, events=[dict(id="HORN_CLEAT", pos=1, turn=2)]),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "combat-actions.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+            first, last = combat_actions.load(path, {"seed": "S", "start_time": 123})[7]
+        self.assertEqual(first["actions"], [])
+        self.assertEqual(last["actions"], [records[3]])
+        self.assertEqual(last["relic_frames"], [records[4]])
+
     def test_groups_by_floor_and_separates_sl_attempts(self):
         run = {"seed": "SEED123", "start_time": 1000}
         rows = [

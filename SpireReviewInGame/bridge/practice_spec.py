@@ -224,7 +224,10 @@ def _extract_frame_room_summary(frame_file: Path | None, backend=None) -> dict:
     be = backend or _load_recording_backend()
     if be is None:
         return {}
-    f = be.decode(frame_file.read_bytes())
+    return _room_summary(be.decode(frame_file.read_bytes()), be)
+
+
+def _room_summary(f, be):
     schema = be.schema
     vocab = be.vocab()
     if int(f.gvals[schema.G.IN_COMBAT]):
@@ -412,11 +415,14 @@ def _room_prefix_steps(
         return [], "当前版本暂不支持直接快进到局外选牌或子确认界面，请选择该层起点节点重打。"
 
     for_map = target_frame.kind == schema.Kind.MAP
-    if for_map and (len(records) == 1 or any(
+    for_rest = target_frame.kind == schema.Kind.REST
+    if (for_map or for_rest) and ((for_map and len(records) == 1) or any(
         r[3].episode_id != target_frame.episode_id or r[3].gvals[schema.G.IN_COMBAT]
         or r[3].gvals[schema.G.ACT_INDEX] != target_frame.gvals[schema.G.ACT_INDEX]
         or r[0] != records[0][0] + i for i, r in enumerate(records)
     )):
+        if for_rest:
+            return [], f"第 {floor} 层缺少连续的火堆操作记录。"
         return [], f"第 {floor} 层缺少同一房间通往选路点的完整记录。"
     if len(records) == 1:
         return [], ""
@@ -515,8 +521,9 @@ def _room_prefix_steps(
             event_idx += 1
             pick = practice_routes.confirmed_cards(records, ser, flow.end, schema, vocab) if for_map else {}
             steps.append({"kind": "EventChoose", "label": key, "index": src_row, **pick})
-        elif frame.kind == schema.Kind.REST and verb == int(schema.Verb.CHOOSE_OPTION) and for_map:
-            if src_row < 0 or act_row[schema.ActionCol.SRC_TABLE] != schema.Table.OPTIONS:
+        elif frame.kind == schema.Kind.REST and verb == int(schema.Verb.CHOOSE_OPTION) and (for_map or for_rest):
+            if (not flow or flow.end not in frames or act_row[schema.ActionCol.SRC_TABLE] != schema.Table.OPTIONS
+                    or not 0 <= src_row < len(frame.table(schema.Table.OPTIONS))):
                 return [], f"第 {floor} 层火堆选项来源不明确。"
             pick = practice_routes.confirmed_cards(records, ser, flow.end, schema, vocab)
             steps.append(practice_routes.rest_step(frame, src_row, frames[flow.end], pick, schema, vocab))
@@ -529,8 +536,25 @@ def _room_prefix_steps(
         if claims or event_idx != len(event_keys) or any(
                 step["kind"] == "EventChoose" and not step["label"] for step in steps):
             return [], f"第 {floor} 层事件或奖励记录不完整，无法恢复到选路前。"
-        if [step["label"] for step in steps if step["kind"] == "RestOption"] != stats.get("rest_site_choices", []):
+    if for_map or for_rest:
+        # The map follows all completed options. A rest target owns only the
+        # earlier ones, even if the recorded run later used the remaining menu.
+        done = [step["label"] for step in steps if step["kind"] == "RestOption"]
+        recorded = stats.get("rest_site_choices") or []
+        if done != (recorded if for_map else recorded[:len(done)]):
             return [], f"第 {floor} 层火堆操作与实际结算不一致。"
+    if for_rest and steps:
+        entry = records[0][3]
+        if entry.kind != schema.Kind.REST:
+            return [], f"第 {floor} 层缺少火堆初始画面。"
+        counters = practice_routes.entry_counters(entry, schema, vocab)
+        if counters:
+            # Attach this check to the first replayed input. Never restore
+            # an activation flag from the later, requested rest menu.
+            steps[0]["restEntry"] = dict(
+                floor=floor, act=int(entry.gvals[schema.G.ACT_INDEX]),
+                counterStates=counters, relicDigest=entry.relic_digest,
+                **_room_summary(entry, be), **practice_routes.expected_rest(entry, schema, vocab))
     return steps, ""
 
 
@@ -780,6 +804,7 @@ def build_practice_spec(
     turn: int = 1,
     step: int = 0,
     target_seq: int = 0,
+    attempt_id: str = "",
     advisor_session: str = "",
     advisor_serial: int = 0,
     review_source: str = "",
@@ -818,6 +843,7 @@ def build_practice_spec(
         room_backend = None
         room_frame_file: Path | None = None
         map_state = None
+        rest_frame = None
         act = -1
         ledger = None
         route = review_category == "route"
@@ -852,6 +878,11 @@ def build_practice_spec(
                 schema = room_backend.schema
                 if route and target.kind != schema.Kind.MAP:
                     return {"schema": SPEC_SCHEMA, "ok": False, "error": "选路节点对应的实录画面不是地图。"}
+                if target.kind == schema.Kind.REST:
+                    rest_frame = target
+                    act = int(target.gvals[schema.G.ACT_INDEX])
+                    if act < 0 or int(target.gvals[schema.G.TOTAL_FLOOR]) != floor or target.gvals[schema.G.IN_COMBAT]:
+                        return {"schema": SPEC_SCHEMA, "ok": False, "error": f"第 {floor} 层火堆画面与目标不符。"}
                 if target.kind == schema.Kind.MAP:
                     if int(target.gvals[schema.G.TOTAL_FLOOR]) != floor or target.gvals[schema.G.IN_COMBAT]:
                         return {"schema": SPEC_SCHEMA, "ok": False, "error": f"目标地图不属于第 {floor} 层的非战斗状态，无法回档重打。"}
@@ -929,6 +960,15 @@ def build_practice_spec(
             if not room_frame_summary:
                 return {"schema": SPEC_SCHEMA, "ok": False, "error": "缺少选路前的角色状态。"}
             expected_state.update(map_state)
+        elif rest_frame is not None and room_prefix:
+            recorded = ledger.frames.get((eff_session, eff_serial))
+            if not room_frame_summary or not recorded or recorded.get("sha") != _file_sha256(room_frame_file).upper():
+                return {"schema": SPEC_SCHEMA, "ok": False, "error": f"第 {floor} 层火堆与本局录制不一致。"}
+            try:
+                expected_state.update(practice_routes.expected_rest(rest_frame, schema, room_backend.vocab()))
+                expected_state["restBodySha"] = hashlib.sha256(rest_frame.payload[schema.GLOBAL_OFFSET:]).hexdigest()
+            except (IndexError, ValueError, KeyError, TypeError) as exc:
+                return {"schema": SPEC_SCHEMA, "ok": False, "error": f"第 {floor} 层火堆无法核实。{exc}"}
         if room_frame_summary:
             expected_state.update(room_frame_summary)
         elif not room_prefix:
@@ -977,6 +1017,8 @@ def build_practice_spec(
         log_path = actions_path if actions_path is not None else (review.OUTPUT / "combat-actions.jsonl")
         by_floor = combat_actions.load(log_path, run)
         attempt = combat_actions.final_attempt(by_floor.get(floor) or [])
+        if attempt_id and (not attempt or attempt.get("attempt") != attempt_id):
+            return {"schema": SPEC_SCHEMA, "ok": False, "error": "该手操作与本层最后一次战斗记录不一致。"}
         need_prefix = target_seq > 0 or turn > 1 or step > 0 or (bool(eff_session) and eff_serial > 0)
         if need_prefix and attempt is None:
             return {
@@ -1067,6 +1109,22 @@ def build_practice_spec(
         target_frame_file = _find_frame_file(eff_frames_root, target_frame_sess, target_frame_ser)
         choice_sha = ""
         advisor_error = ""
+        anchor_session, anchor_serial = "", 0
+        if target_rec and target_rec.get("serial") == 0 and boundary_kind != "PendingChoice":
+            # The scan used to check history can be AFTER the target. Keep it
+            # separate from the actual handoff and its expected game state.
+            from practice_burst import gap_anchor
+            target_frame_sess = ""
+            try:
+                if target_rec.get("round") != turn or target_rec.get("seq") != len(prefix_actions) + 1:
+                    raise ValueError("该手操作与本次战斗的回合或序号不一致。")
+                _, _, (anchor_session, anchor_serial) = gap_anchor(attempt["actions"], resolved_seq - 1)
+                if not _find_frame_file(eff_frames_root, anchor_session, anchor_serial):
+                    raise ValueError("找不到连续操作的核对画面。")
+            except ValueError as exc:
+                if target_seq:
+                    return {"schema": SPEC_SCHEMA, "ok": False, "error": str(exc)}
+                advisor_error = str(exc)
         if boundary_kind == "PendingChoice":
             try:
                 if target_frame_file is None or shared_with_prefix:
@@ -1132,7 +1190,9 @@ def build_practice_spec(
                 "advisorSerial": target_frame_ser,
                 "advisorError": advisor_error,
                 "choiceBodySha": choice_sha,
-                "replayBurst": shared_with_prefix and not advisor_error,
+                "replayBurst": (shared_with_prefix or anchor_serial > 0) and not advisor_error,
+                "replayAnchorSession": anchor_session,
+                "replayAnchorSerial": anchor_serial,
                 "boundaryKind": boundary_kind,
                 "prefixActions": prefix_actions,
             },

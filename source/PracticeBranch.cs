@@ -78,6 +78,7 @@ internal sealed class PracticeMeltedSlot
 
 internal sealed class PracticeRoomStep
 {
+    public PracticeExpectedState? RestEntry { get; set; }
     public string Kind { get; set; } = "";
     public string Label { get; set; } = "";
     public int Index { get; set; } = -1;
@@ -147,6 +148,8 @@ internal sealed class PracticeCombatSpec
     public string AdvisorError { get; set; } = "";
     public string ChoiceBodySha { get; set; } = "";
     public bool ReplayBurst { get; set; }
+    public string ReplayAnchorSession { get; set; } = "";
+    public long ReplayAnchorSerial { get; set; }
     public List<PracticeCombatAction> PrefixActions { get; set; } = new();
 }
 
@@ -161,6 +164,14 @@ internal sealed class PracticeCombatAction
     public int PreEnergy { get; set; } = -1;
     public int PreBlock { get; set; } = -1;
     public JsonElement Data { get; set; }
+}
+
+internal sealed class PracticeCounterState
+{
+    public int Pos { get; set; } = -1;
+    public string Id { get; set; } = "";
+    public int Counter { get; set; } = -1;
+    public string Status { get; set; } = "";
 }
 
 internal sealed class PracticeExpectedState
@@ -185,6 +196,11 @@ internal sealed class PracticeExpectedState
     public int? MapX { get; set; }
     public int? MapY { get; set; }
     public List<PracticeMapPoint>? MapChoices { get; set; }
+    public List<string>? RestOptions { get; set; }
+    public bool RestCanProceed { get; set; }
+    public string RestBodySha { get; set; } = "";
+    public string RelicDigest { get; set; } = "";
+    public List<PracticeCounterState> CounterStates { get; set; } = new();
     public List<PracticeCardSpec>? Deck { get; set; }
     public List<string>? Relics { get; set; }
 
@@ -196,12 +212,16 @@ internal sealed class PracticeExpectedState
             throw new InvalidOperationException("当前可选择的路线与实战不一致。");
     }
 
-    public void VerifyMapInventory(IEnumerable<(string Id, int Upgrade)> deck, IEnumerable<string> relics)
+    public bool RestMenuMatches(IEnumerable<string> enabled, bool canProceed) =>
+        RestOptions != null && RestCanProceed == canProceed &&
+        enabled.Order(StringComparer.Ordinal).SequenceEqual(RestOptions.Order(StringComparer.Ordinal));
+
+    public void VerifyRoomInventory(IEnumerable<(string Id, int Upgrade)> deck, IEnumerable<string> relics)
     {
         if (Deck == null || !deck.Order().SequenceEqual(Deck.Select(c => (c.Id, c.Upgrade)).Order()))
-            throw new InvalidOperationException("选路前的牌组或强化等级与实战不一致。");
+            throw new InvalidOperationException("接手前的牌组或强化等级与实战不一致。");
         if (Relics == null || !relics.Order(StringComparer.Ordinal).SequenceEqual(Relics.Order(StringComparer.Ordinal)))
-            throw new InvalidOperationException("选路前的遗物与实战不一致。");
+            throw new InvalidOperationException("接手前的遗物与实战不一致。");
     }
 }
 
@@ -266,6 +286,9 @@ internal static class PracticeBranch
 
     private static void OnSandboxExited(string reason)
     {
+        // The close callback owns the review location for this practice only.
+        if (!PracticeSandbox.IsIsolated)
+            _closeOverlay = null;
         Callable.From(() =>
         {
             EndFastForwardUi();
@@ -300,6 +323,7 @@ internal static class PracticeBranch
         int turn = 1,
         int step = 0,
         int targetSeq = 0,
+        string attemptId = "",
         string advisorSession = "",
         long advisorSerial = 0,
         string reviewSource = "",
@@ -318,7 +342,7 @@ internal static class PracticeBranch
         try
         {
             spec = await FetchSpecAsync(
-                pythonPath, bridgePath, runPath, kind, floor, postRoom, openShop, turn, step, targetSeq,
+                pythonPath, bridgePath, runPath, kind, floor, postRoom, openShop, turn, step, targetSeq, attemptId,
                 advisorSession, advisorSerial, reviewSource, reviewCategory, label, token);
         }
         catch (OperationCanceledException)
@@ -350,8 +374,6 @@ internal static class PracticeBranch
             }
         }
 
-        // Preserve previous _lastSpec until new spec succeeds EnterIsolation (for safe mid-practice switching).
-        _closeOverlay = closeReviewOverlay;
         return await LaunchWithSpecAsync(sessionId, spec, closeReviewOverlay, token);
     }
 
@@ -419,6 +441,7 @@ internal static class PracticeBranch
             PracticeSandbox.EnterIsolation(sessionId);
             isolationAcquired = true;
             _lastSpec = spec;
+            _closeOverlay = closeReviewOverlay;
 
             // Seed the immutable original checkpoint copy into the isolated local practice store as SL baseline.
             PracticeSandbox.SeedPracticeBaselineSave(save);
@@ -460,7 +483,8 @@ internal static class PracticeBranch
             {
                 PracticeSandbox.SetState(sessionId, PracticeState.FastForwarding);
                 if (hasRoomPrefix)
-                    await FastForwardRoomPrefixAsync(spec.RoomPrefixSteps, token, spec.OpenMap);
+                    await FastForwardRoomPrefixAsync(spec.RoomPrefixSteps, token, spec.OpenMap,
+                        spec.ExpectedState?.RestOptions != null);
                 if (hasEventPrefix)
                     await FastForwardRoomPrefixAsync(spec.EventPrefixSteps, token);
                 if (hasCombatPrefix && spec.Combat is not null)
@@ -480,7 +504,9 @@ internal static class PracticeBranch
 
             if (spec.OpenMap)
                 await OpenVerifiedMapAsync(spec, runState, token);
-            VerifyExpectedState(spec);
+            else if (spec.ExpectedState is { RestOptions: not null } restState)
+                await WaitForRestMenuAsync(runState, restState, token);
+            VerifyExpectedState(spec.ExpectedState, spec.OpenMap);
 
             // Restore 1x speed & audio before serial Advisor context reconstruction, while keeping
             // the input-blocker overlay active so player actions cannot race with T0 handoff.
@@ -571,17 +597,48 @@ internal static class PracticeBranch
             if (!string.IsNullOrEmpty(slot.Id) &&
                 !string.Equals(relic.Id.Entry, slot.Id, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException($"恢复熔化遗物状态失败：槽位 {slot.Pos} 预期 {slot.Id}，实际 {relic.Id.Entry}。");
-            if (RelicStatusProp?.CanWrite == true)
-                RelicStatusProp.SetValue(relic, RelicStatus.Disabled);
-            else if (RelicStatusField is not null)
-                RelicStatusField.SetValue(relic, RelicStatus.Disabled);
-            else
-                throw new InvalidOperationException($"无法写入遗物 {relic.Id.Entry} 的 Disabled 状态。");
+            SetRelicStatus(relic, RelicStatus.Disabled);
+        }
+    }
+
+    private static void SetRelicStatus(RelicModel relic, RelicStatus status)
+    {
+        if (RelicStatusProp?.CanWrite == true)
+            RelicStatusProp.SetValue(relic, status);
+        else if (RelicStatusField is not null)
+            RelicStatusField.SetValue(relic, status);
+        if (relic.Status != status)
+            throw new InvalidOperationException($"无法恢复遗物 {relic.Id.Entry} 的激活状态。");
+    }
+
+    private static Task WaitForRestMenuAsync(RunState state, PracticeExpectedState expected, CancellationToken token) =>
+        WaitForRoomAsync(() => state.CurrentRoom is RestSiteRoom && NRun.Instance?.RestSiteRoom is { } room &&
+            expected.RestMenuMatches(RunManager.Instance.RestSiteSynchronizer.GetLocalOptions()
+                .Where(o => o.IsEnabled).Select(o => o.OptionId), room.ProceedButton.IsEnabled),
+            token, "火堆剩余选项与实战不一致，无法从这里重打。");
+
+    private static void RestoreEntryCounters(Player player, PracticeExpectedState entry)
+    {
+        var evidence = SpireReview.Protocol.RelicEvidence.Capture(player);
+        if (evidence == null || entry.RelicDigest != evidence.digest)
+            throw new InvalidOperationException("进房时的遗物记录与实战不一致。");
+        foreach (var saved in entry.CounterStates)
+        {
+            if ((uint)saved.Pos >= (uint)evidence.ids.Length || evidence.ids[saved.Pos] != saved.Id ||
+                saved.Counter < 0 || evidence.counters[saved.Pos] != saved.Counter)
+                throw new InvalidOperationException("进房时的遗物位置或计数与实战不一致。");
+            var relic = player.Relics[saved.Pos];
+            if (relic.IsMelted || relic.Status is not (RelicStatus.Normal or RelicStatus.Active) ||
+                saved.Status is not ("Normal" or "Active"))
+                throw new InvalidOperationException("无法核实进房时的计数遗物状态。");
+            var status = saved.Status == "Active" ? RelicStatus.Active : RelicStatus.Normal;
+            if (relic.Status != status)
+                SetRelicStatus(relic, status);
         }
     }
 
     private static async Task FastForwardRoomPrefixAsync(List<PracticeRoomStep> steps, CancellationToken token,
-                                                         bool forMap = false)
+                                                         bool forMap = false, bool forRest = false)
     {
         var game = NGame.Instance ?? throw new InvalidOperationException("NGame.Instance is null");
         var tree = game.GetTree();
@@ -597,6 +654,12 @@ internal static class PracticeBranch
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
         }
 
+        if (forRest && steps[0].RestEntry is { } entry)
+        {
+            await WaitForRestMenuAsync(state, entry, token);
+            VerifyExpectedState(entry);
+            RestoreEntryCounters(player, entry);
+        }
         var claimedRewards = new HashSet<Reward>();
 
         // Some items open a follow-up prompt. A hidden prompt must not leave
@@ -619,7 +682,7 @@ internal static class PracticeBranch
                 case "TreasureOpen" when forMap && state.CurrentRoom is TreasureRoom:
                     await ReplayTreasureAsync(step, token);
                     break;
-                case "RestOption" when forMap && state.CurrentRoom is RestSiteRoom:
+                case "RestOption" when (forMap || forRest) && state.CurrentRoom is RestSiteRoom:
                     await ReplayRestAsync(step, token);
                     break;
 
@@ -835,16 +898,17 @@ internal static class PracticeBranch
             throw new InvalidOperationException($"无法确认火堆选项：{step.Label}。");
         var option = options[matches[0]];
         var selector = RoomCardSelector(step);
-        if (option.OptionId == "SMITH" && selector == null)
-            throw new InvalidOperationException("火堆升级缺少实际选牌记录。");
+        if (selector == null && (option.OptionId is "SMITH" or "COOK"))
+            throw new InvalidOperationException("火堆操作缺少实际选牌记录。");
         using (selector == null ? null : run.CardSelectorStack.UseLocalSelector(selector))
         {
             var action = sync.ChooseLocalOption(matches[0]);
-            await WaitForRoomAsync(() => action.IsCompleted, token, "火堆操作未完成，无法恢复选路前状态。");
+            await WaitForRoomAsync(() => action.IsCompleted, token, "火堆操作未完成，无法恢复接手前状态。");
             if (!await action || selector is { RemainingCardPicks: > 0 } || selector?.LastError != null)
                 throw new InvalidOperationException(selector?.LastError ?? "火堆操作未按实战完成。");
         }
         room.AfterSelectingOption(option);
+        await WaitForRoomAsync(() => room.ProceedButton.IsEnabled, token, "火堆操作尚未结算。");
     }
 
     private static IEnumerable<T> RoomControls<T>(Node node) where T : Control
@@ -1362,9 +1426,8 @@ internal static class PracticeBranch
         throw new TimeoutException($"等待战斗第 {targetTurn} 回合就绪超时。");
     }
 
-    private static void VerifyExpectedState(PracticeLaunchSpec spec)
+    private static void VerifyExpectedState(PracticeExpectedState? exp, bool forMap = false)
     {
-        var exp = spec.ExpectedState;
         if (exp is null)
             return;
         var run = RunManager.Instance?.DebugOnlyGetState()
@@ -1385,9 +1448,9 @@ internal static class PracticeBranch
             throw new InvalidOperationException($"局面核验失败：金币不一致（预期 {exp.Gold.Value}，实际 {player.Gold}）。");
         if (exp.RelicCount.HasValue && exp.RelicCount.Value >= 0 && player.Relics.Count != exp.RelicCount.Value)
             throw new InvalidOperationException($"局面核验失败：遗物数量不一致（预期 {exp.RelicCount.Value}，实际 {player.Relics.Count}）。");
-        if (spec.OpenMap)
-            exp.VerifyMapInventory(PileType.Deck.GetPile(player).Cards.Select(c => (c.Id.Entry, c.CurrentUpgradeLevel)),
-                                   player.Relics.Select(r => r.Id.Entry));
+        if (forMap || exp.RestOptions != null)
+            exp.VerifyRoomInventory(PileType.Deck.GetPile(player).Cards.Select(c => (c.Id.Entry, c.CurrentUpgradeLevel)),
+                                    player.Relics.Select(r => r.Id.Entry));
         if (exp.DeckCount.HasValue && exp.DeckCount.Value >= 0)
         {
             var actualDeck = PileType.Deck.GetPile(player).Cards.Count;
@@ -1478,6 +1541,7 @@ internal static class PracticeBranch
         int turn,
         int step,
         int targetSeq,
+        string attemptId,
         string advisorSession,
         long advisorSerial,
         string reviewSource,
@@ -1531,6 +1595,11 @@ internal static class PracticeBranch
             {
                 psi.ArgumentList.Add("--target-seq");
                 psi.ArgumentList.Add(targetSeq.ToString(CultureInfo.InvariantCulture));
+                if (!string.IsNullOrEmpty(attemptId))
+                {
+                    psi.ArgumentList.Add("--attempt-id");
+                    psi.ArgumentList.Add(attemptId);
+                }
             }
             if (!string.IsNullOrEmpty(advisorSession) && advisorSerial > 0)
             {
@@ -1805,7 +1874,7 @@ internal static class PracticeBranch
         box.AddThemeConstantOverride("separation", 12);
         panel.AddChild(box);
 
-        var title = new Label { Text = "回档重打未能完成（已安全退回主菜单）" };
+        var title = new Label { Text = "回档重打未能完成" };
         title.AddThemeFontSizeOverride("font_size", 19);
         title.AddThemeColorOverride("font_color", new Color(0.96f, 0.50f, 0.44f));
         box.AddChild(title);
@@ -1820,7 +1889,8 @@ internal static class PracticeBranch
 
         var body = new Label
         {
-            Text = $"错误原因：{detail}\n\n已解除练习隔离并清理临时存档，正式存档、云存档与历史战绩均未受影响。",
+            Text = PracticeSandbox.IsIsolated ? $"错误原因：{detail}" :
+                $"错误原因：{detail}\n\n已解除练习隔离并清理临时存档，正式存档、云存档与历史战绩均未受影响。",
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         };
         body.AddThemeFontSizeOverride("font_size", 15);

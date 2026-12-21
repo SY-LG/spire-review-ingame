@@ -349,6 +349,24 @@ class PracticeAdvisorTests(unittest.TestCase):
             self.assertFalse(rejected["ok"])
             self.assertEqual([c[0]["op"] for c in calls], ["hello"])
 
+    def test_verified_first_action_preserves_floor_history_and_excludes_future_scan(self):
+        hello = dict(ok=True, model_character="FOOL", model_file="FOOL.pt", reset_flags=9)
+        for history in ([], [dict(raw=_make_obs_frame(7, 13), chosen=3)]):
+            calls = []
+            extracted = dict(character="FOOL", prefix=history, targetAutomatic=False)
+            with mock.patch.object(practice_advisor, "extract_floor_prefix", return_value=(extracted, None)), \
+                    mock.patch("practice_burst.verified_prefix", return_value=([], "a" * 64)):
+                out = practice_advisor.rebuild_advisor_context(
+                    host="offline", port=0, practice_game="practice-first", live_episode=8,
+                    advisor_session="s", target_serial=7, floor=2, attempt_id="final",
+                    target_seq=1, run_path=Path("test.run"),
+                    client_factory=lambda **kw: _FakeTcpClient([hello, dict(ok=True), dict(ok=True)], calls))
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(out["targetBodySha"], "a" * 64)
+            self.assertEqual(out["prefixCount"], len(history))
+            self.assertEqual([c[0]["op"] for c in calls], ["hello", "reset"] + ["infer"] * len(history))
+            self.assertEqual(out["lastAction"], 3 if history else -1)
+
     def test_handoff_after_auto_peek_needs_target_proof_but_no_synthetic_decision(self):
         calls = []
         hello = dict(ok=True, model_character="FOOL", model_file="FOOL.pt", reset_flags=9)

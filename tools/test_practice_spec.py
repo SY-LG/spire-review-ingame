@@ -45,6 +45,43 @@ def _make_save(act: int, visited_count: int, *, finished: bool = False) -> dict:
 
 
 class PracticeSpecTests(unittest.TestCase):
+    def test_unobserved_input_keeps_real_attempt_and_separate_history_boundary(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run = _write_json(root / "run.json", _make_run())
+        _write_json(root / "act-01-room-02-room-entry-test.save", _make_save(0, 1))
+        base = dict(schema=1, attempt="final", combat=1, seed="SEED123", start=1700000000, act=0, floor=2, hp=70)
+        records = [dict(base, type="combat_begin", session="prior", serial=90)]
+        for seq, verb in enumerate(["use_potion", "play_card", "end_turn"], 1):
+            records.append(dict(base, type="action", seq=seq, round=1, verb=verb, data={},
+                                session="prior" if seq < 3 else "current", serial=0 if seq < 3 else 91))
+        log = root / "actions.jsonl"
+        log.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+        folder = root / "frames" / "current"
+        folder.mkdir(parents=True)
+        proof = folder / "00091-Combat.bin"
+        proof.write_bytes(b"for verification only")
+
+        def launch(**kwargs):
+            return practice_spec.build_practice_spec(run, kind="combat", floor=2, actions_path=log,
+                                                     archive_dir=root, frames_root=folder.parent, **kwargs)
+
+        for seq in (0, 1, 2):
+            with mock.patch.object(practice_spec, "_extract_frame_combat_summary") as read:
+                spec = launch(target_seq=seq, attempt_id="final" if seq else "")
+                read.assert_not_called()
+            self.assertTrue(spec["ok"], spec)
+            combat = spec["combat"]
+            self.assertEqual((combat["advisorSession"], combat["advisorSerial"]), ("", 0))
+            self.assertEqual((combat["replayAnchorSession"], combat["replayAnchorSerial"]), ("current", 91))
+            self.assertEqual(combat["boundaryKind"], "BeforeAction" if seq else "TurnStart")
+            self.assertTrue(combat["replayBurst"])
+            self.assertEqual([a["seq"] for a in combat["prefixActions"]], [1] if seq == 2 else [])
+        self.assertFalse(launch(target_seq=1, attempt_id="previous")["ok"])
+        self.assertFalse(launch(target_seq=1, turn=2)["ok"])
+        proof.unlink()
+        self.assertFalse(launch(target_seq=1)["ok"])
+        self.assertTrue(launch()["combat"]["advisorError"])
+
     def test_room_entry_and_finished_room_checkpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

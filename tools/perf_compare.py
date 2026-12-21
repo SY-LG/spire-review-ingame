@@ -181,11 +181,22 @@ def validate_report(report) -> list[str]:
             return ["缺少节点、决策或模型"]
         frames = {}
         seen = set()
+        last_seq = {}
         previous = None
         for row in report["decisions"]:
             path = "决策" + _where(row)
             expected = f"{row['session']}:{row['serial']}"
-            if row.get("reconstructed"):
+            attempt = row.get("combat_attempt")
+            if attempt:
+                seq = row["combat_seq"]
+                if not row["combat"] or type(seq) is not int or seq != last_seq.get(attempt, 0) + 1:
+                    errors.append(path + " 战斗操作顺序不符")
+                last_seq[attempt] = seq
+            if attempt and not row["serial"]:
+                expected = f"combat/{attempt}/action/{seq}"
+                if row.get("live_result") or not row.get("reconstructed"):
+                    errors.append(path + " 缺少可验证的补算结果")
+            elif row.get("reconstructed"):
                 seq = row["combat_seq"]
                 if (not row["combat"] or type(seq) is not int or seq <= 1 or not previous
                         or previous.get("combat_seq") != seq - 1

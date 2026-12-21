@@ -67,16 +67,20 @@ class ResultsTest(unittest.TestCase):
 
 class ReconstructionTest(unittest.TestCase):
     def setUp(self):
-        self.actions = [dict(session="s", serial=n, seq=i+1, verb=verb, round=1)
+        self.actions = [dict(attempt="test", floor=2, session="s", serial=n, seq=i+1, verb=verb, round=1)
                         for i, (n, verb) in enumerate([(6, "play_card"), (6, "end_turn"), (7, "play_card")])]
         self.rows = [dict(combat=True, session="s", floor=2, id=f"s:{n}", serial=n, automatic=False,
-                          chosen=choice) for n, choice in [(6, ""), (7, "打击")]]
-        self.attempt = dict(actions=self.actions, end=dict(hp=50, won=True), floor=2)
+                          chosen=choice, decision_verb="PLAY_CARD", won=0, round=1, pwin=.8, kind="COMBAT")
+                     for n, choice in [(6, ""), (7, "打击")]]
+        self.attempt = dict(attempt="test", act=0, actions=self.actions, end=dict(hp=50, won=True), floor=2)
         self.anchors = {("s", r["serial"]): r for r in self.rows}
 
     def test_independent_session_and_serial(self):
-        self.assertEqual(steps._groups(self.attempt, self.anchors), {("s", 6): [0, 1]})
-        self.assertFalse(steps._groups(self.attempt, {("another", 6): self.rows[0]}))
+        matched = next(steps._plans({2: [self.attempt]}, self.rows, None))
+        self.assertEqual(matched.anchored_gaps(), {("s", 6): [0, 1]})
+        stale = next(steps._plans({2: [self.attempt]}, [dict(self.rows[0], session="another")], None))
+        self.assertFalse(stale.anchored_gaps())
+        self.assertEqual(list(stale.gaps()), [[0, 1, 2]])
 
     def test_both_boundary_frames_required(self):
         frames = [SimpleNamespace(payload=b"h"*64 + bytes([i])) for i in range(3)]
@@ -125,15 +129,18 @@ class ReconstructionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             steps._validated_frames(dict(stepsConsumed=2), self.attempt, None, None)
 
-    def test_no_save_or_failed_reader_preserves_original_rows(self):
+    def test_no_save_retains_every_action_and_failed_reader_keeps_original_rows(self):
         errors = []
         with patch.object(steps.combat_actions, "load", return_value={2: [self.attempt]}), \
                 patch.object(review, "RecordingBackend", return_value=SimpleNamespace()), \
                 patch.object(steps.room_replay, "archive_for", return_value=None):
-            result = steps.complete({}, self.rows, errors, None, None, [], "", print)
-        self.assertEqual(result, [dict(self.rows[0], incomplete_group=True), self.rows[1]])
+            result = steps.complete({}, self.rows, errors, Path("mod"), Path("advisor"), [], "", print)
+        self.assertEqual([r["combat_seq"] for r in result], [1, 2, 3])
+        self.assertEqual([r["pwin"] for r in result], [None, None, .8])
+        self.assertTrue(all(r["incomplete_group"] and r["chosen"] for r in result[:2]))
+        self.assertEqual(result[2], dict(self.rows[1], combat_attempt="test", combat_seq=3))
         self.assertNotIn("incomplete_group", self.rows[0])
-        self.assertIn("未补算", errors[0])
+        self.assertIn("缺少存档或重放引擎", errors[0])
         with patch.object(steps.combat_actions, "load", side_effect=OSError("test")):
             self.assertEqual(steps.complete({}, self.rows, errors, None, None, [], "", print), self.rows)
 

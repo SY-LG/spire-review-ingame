@@ -32,8 +32,8 @@ class AlignmentTests(unittest.TestCase):
             dict(verb="play_card", serial=9),
         ]
         for i, action in enumerate(self.actions, 1):
-            action.update(seq=i, floor=2, round=1, session="sample")
-        self.attempt = dict(floor=2, actions=self.actions, won=True, end=dict(hp=30, won=True))
+            action.update(seq=i, floor=2, round=1, session="sample", attempt="current")
+        self.attempt = dict(attempt="current", floor=2, actions=self.actions, won=True, end=dict(hp=30, won=True))
         self.steps = []
         self.frames = {}
         for i, (seq, part, phase, verb) in enumerate([
@@ -81,9 +81,9 @@ class AlignmentTests(unittest.TestCase):
     def test_automatic_shared_input_requires_a_unique_legal_action(self):
         frames, spans = self.validate()
         key = ("sample", 9)
-        row = dict(session="sample", serial=9, automatic=True, chosen="")
+        row = dict(session="sample", serial=9, automatic=True, chosen="", floor=2, combat=True, won=0)
         files = {key: NS(read_bytes=lambda: frames[3].payload)}
-        groups = cs._groups(self.attempt, {key: row})
+        groups = cs.combat_ledger.Plan([self.attempt], [row], {}).anchored_gaps()
         self.assertEqual(groups, {key: [1, 2]})
         args = (groups[key], frames, self.actions, row, files)
         opts = dict(anchors={key: row}, steps=self.steps, spans=spans, decoder=self.decoder)
@@ -123,13 +123,15 @@ class AlignmentTests(unittest.TestCase):
 
     def test_coverage_finds_missing_groups_even_if_no_report_row_survives(self):
         ledger = {2: [dict(actions=[dict(a, serial=15) for a in self.actions]), self.attempt]}
-        rows = [dict(combat=True, floor=2, round=1, session="sample", serial=9, chosen="打击",
+        rows = [dict(combat=True, combat_attempt="current", floor=2, round=1, session="sample", serial=9, chosen="打击",
                      combat_seq=i, decision_verb="PLAY_CARD", reconstructed=i > 2, pwin=0.4)
                 for i in (2, 3)]
+        rows.insert(0, dict(rows[0], combat_seq=1, serial=8, chosen="选牌", decision_verb="CONFIRM_SELECTION"))
         self.assertEqual(verify_coverage(ledger, rows), dict(
-            battles=1, groups=1, actions=2, covered=2, errors=[]))
-        for changed in ([], rows[:1], rows[::-1], [rows[0], rows[0]], [*rows, rows[1]],
-                        [rows[0], dict(rows[1], round=2)], [rows[0], dict(rows[1], session="other")]):
+            battles=1, groups=1, actions=3, covered=3, unvalued=0, errors=[]))
+        for changed in ([], rows[:1], rows[1:], rows[::-1], [rows[0], rows[0]], [*rows, rows[1]],
+                        [rows[0], dict(rows[1], round=2), rows[2]], [*rows[:2], dict(rows[2], session="other")],
+                        [dict(rows[0], combat_attempt="old"), *rows[1:]]):
             with self.subTest(rows=changed):
                 self.assertTrue(verify_coverage(ledger, changed)["errors"])
 

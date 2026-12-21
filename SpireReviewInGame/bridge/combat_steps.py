@@ -1,28 +1,16 @@
-"""Fill only verified gaps between recorded combat observations, in memory."""
+"""Enrich the action ledger with live observations and verified, isolated replay steps."""
 from __future__ import annotations
 
 import base64
-from collections import defaultdict
 from contextlib import ExitStack
 
 import combat_actions
+import combat_ledger
+from combat_ledger import key as _key
 import combat_observations
 import combat_replay
 import review
 import room_replay
-
-
-def _key(action):
-    return action.get("session"), action.get("serial")
-
-
-def _groups(attempt, anchors):
-    groups = defaultdict(list)
-    for i, action in enumerate(attempt["actions"]):
-        groups[_key(action)].append(i)
-    return {key: offsets for key, offsets in groups.items()
-            if key in anchors and (len(offsets) > 1
-                                   or not anchors[key]["automatic"] and not anchors[key]["chosen"])}
 
 
 def _validate_span(action, phases):
@@ -129,6 +117,39 @@ def _end_relic_verified(attempt, baseline):
     return bool(recorded and recorded == replayed)
 
 
+def verify_gap_boundary(action, frame, row, path):
+    """An adjacent observation proves the gap only on exact body equality."""
+    if (path is None or row["round"] != action["round"] or len(frame.payload) <= 64
+            or frame.payload[64:] != path.read_bytes()[64:]):
+        raise ValueError("缺失操作相邻的局面与实战不一致")
+
+
+def _verify_gap(plan, offsets, frames, spans, files, baseline):
+    """Missing serials have no left-hand Advisor frame. Require real evidence on the other side."""
+    first, right = offsets[0], offsets[-1] + 1
+    if any(len(spans[i]) != 1 or "queuedFromPick" in plan.actions[i] for i in offsets):
+        raise ValueError("选牌或排队操作缺少独立的决策边界")
+    if first == 0 and right == len(plan.actions):
+        raise ValueError("本场没有可核对的实战画面")
+    if right == len(plan.actions) and not _end_relic_verified(plan.attempt, baseline):
+        raise ValueError("末手缺少可核对的战斗结束证据")
+    models = set()
+    for i in (right, first - 1):
+        if i < 0 or i >= len(plan.actions):
+            continue
+        # A shared serial describes the first input, never the last one.
+        ref = _key(plan.actions[i])
+        i = plan.by_key[ref][0]
+        row = plan.anchors[ref]
+        k = spans[i][-1]
+        verify_gap_boundary(plan.actions[i], frames[k], row, files.get(ref))
+        if row.get("model") and row["model"] != review.RECORDED_MODEL:
+            models.add(row["model"])
+    if len(models) != 1:
+        raise ValueError("无法核实相邻实战画面的估值模型")
+    return models.pop()
+
+
 def _verify_group(offsets, frames, actions, anchor, files, *, anchors, steps, spans, decoder,
                   end_relic_verified=False):
     if offsets != list(range(offsets[0], offsets[-1] + 1)):
@@ -206,6 +227,20 @@ def _peek_steps(actions, frames, spans, anchors, files, verified):
     return peeks
 
 
+def _infer_step(name, seq, serial, model, k, frames, steps, contexts, backend, decoder, folder, character):
+    frame = frames[k]
+    try:
+        previous = combat_replay.install_context(backend.engine, name, contexts[k])
+        result = backend.evaluate(frame, frame.payload, name, seq, previous, False, character)
+    finally:
+        combat_replay.cleanup_context(backend.engine, name)
+    if not result.get("model") or result["model"] != model:
+        raise ValueError("补算模型与实战估值不一致")
+    row = _render(decoder, folder, serial, frame, steps[k], result, character)
+    row.update(id=name, combat_seq=seq, reconstructed=True)
+    return row
+
+
 def _expand(anchor, offsets, attempt, frames, steps, spans, contexts, backend, decoder, folder, character, check):
     # Commit the entire group together; a failed inference must not give one
     # input credit for the combined effect of multiple actions.
@@ -224,7 +259,7 @@ def _expand(anchor, offsets, attempt, frames, steps, spans, contexts, backend, d
     elif not first["chosen"]:
         result = anchor.get("_unmatched_result") or {}
         formatted = _render(decoder, folder, serial, frames[i], steps[i], result, character)
-        for field in ("chosen", "top", "decision_verb", "used_potion", "identical_card"):
+        for field in ("chosen", "top", "decision_verb", "used_potion", "identical_card", "_observed_input"):
             if field in formatted:
                 first[field] = formatted[field]
         first["verified_action"] = True
@@ -236,16 +271,8 @@ def _expand(anchor, offsets, attempt, frames, steps, spans, contexts, backend, d
         seq = attempt["actions"][pos]["seq"]
         i = spans[pos][0]
         name = f"{anchor['id']}/action/{seq}"
-        frame = frames[i]
-        try:
-            previous = combat_replay.install_context(backend.engine, name, contexts[i])
-            result = backend.evaluate(frame, frame.payload, name, seq, previous, False, character)
-        finally:
-            combat_replay.cleanup_context(backend.engine, name)
-        if not result.get("model") or result["model"] != first["model"]:
-            raise ValueError("补算模型与实战估值不一致")
-        extra = _render(decoder, folder, serial, frame, steps[i], result, character)
-        extra.update(id=name, combat_seq=seq, reconstructed=True)
+        extra = _infer_step(name, seq, serial, first["model"], i, frames, steps, contexts,
+                            backend, decoder, folder, character)
         if queued and pos == offsets[1]:
             if extra.get("decision_verb") != "USE_POTION":
                 raise ValueError("排队用药与操作不符")
@@ -256,19 +283,94 @@ def _expand(anchor, offsets, attempt, frames, steps, spans, contexts, backend, d
     return expanded
 
 
-def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, backend=None,
-             desktop=False, replay_dir=None, check=lambda: None):
-    """Classify observed transitions first. Start the replay host only for gaps."""
-    import bridge
-
+def load_ledger(run, errors):
     try:
-        ledger = combat_actions.load(review.OUTPUT / "combat-actions.jsonl", run)
+        return combat_actions.load(review.OUTPUT / "combat-actions.jsonl", run)
     except (OSError, ValueError, TypeError, OverflowError) as exc:
         errors.append(f"无法读取战斗操作，已保留原逐手记录（{exc}）。")
+        return {}
+
+
+def _plans(ledger, rows, mod):
+    names = review.game_choice_titles(mod.parent.parent) if mod else {}
+    for attempts in ledger.values():
+        if attempts and attempts[-1]["actions"]:
+            plan = combat_ledger.Plan(attempts, rows, names)
+            plan.bind()
+            yield plan
+
+
+def preview(ledger, rows, mod):
+    """Use the same identities and ordering while the model is still loading."""
+    return combat_ledger.merge(rows, _plans(ledger, rows, mod), [], preview=True) if ledger else rows
+
+
+def _resolve(plan, attempt, groups, gaps, baseline, frames, spans, files, folders,
+             backend, decoder, character, check):
+    steps = baseline["stepFrames"]
+    anchors = plan.anchors
+    verified = {}
+    checked_gaps = []
+    for key, offsets in groups.items():
+        check()
+        try:
+            _verify_group(offsets, frames, attempt["actions"], anchors[key], files,
+                          anchors=anchors, steps=steps, spans=spans, decoder=decoder,
+                          end_relic_verified=_end_relic_verified(attempt, baseline))
+            verified[key] = offsets
+        except Exception as exc:
+            plan.failures.update(dict.fromkeys(offsets, str(exc)))
+    for offsets in gaps:
+        check()
+        try:
+            model = _verify_gap(plan, offsets, frames, spans, files, baseline)
+            checked_gaps.append((offsets, model))
+        except Exception as exc:
+            plan.failures.update(dict.fromkeys(offsets, str(exc)))
+
+    missing = {spans[i][0] for offsets in verified.values() for i in offsets[1:]}
+    missing.update(spans[i][0] for offsets, _ in checked_gaps for i in offsets)
+    peeks = _peek_steps(attempt["actions"], frames, spans, anchors, files, verified)
+    contexts = combat_replay.build_turn_contexts(
+        backend.engine, steps, capture_steps=missing, peek_steps=peeks) if missing else {}
+    for key, offsets in verified.items():
+        check()
+        try:
+            expanded = _expand(anchors[key], offsets, attempt, frames, steps, spans, contexts, backend,
+                               decoder, folders[key[0]], character, check)
+            if any(row.get("pwin") is None or not combat_ledger.matches(plan.actions[i], row)
+                   for i, row in zip(offsets, expanded, strict=True)):
+                raise ValueError("实战操作或估值无法核实")
+            plan.resolved.update(zip(offsets, expanded))
+        except Exception as exc:
+            plan.failures.update(dict.fromkeys(offsets, str(exc)))
+    for offsets, model in checked_gaps:
+        # Do not publish a partial sequence or attribute its combined change to one action.
+        batch = {}
+        try:
+            for i in offsets:
+                check()
+                a = plan.actions[i]
+                row = _infer_step(plan.identity(i), a["seq"], 0, model, spans[i][0], frames, steps,
+                                  contexts, backend, decoder, folders[plan.session], character)
+                if not combat_ledger.matches(a, row):
+                    raise ValueError("重放动作与实战操作不一致")
+                row["won"] = plan.won  # The room host starts its own episode counter.
+                batch[i] = row
+            plan.resolved.update(batch)
+        except Exception as exc:
+            plan.failures.update(dict.fromkeys(offsets, str(exc)))
+
+
+def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, backend=None,
+             desktop=False, replay_dir=None, check=lambda: None, ledger=None):
+    """Only start a replay host when a committed input lacks a reliable observation."""
+    import bridge
+
+    plans = list(_plans(load_ledger(run, errors) if ledger is None else ledger, rows, mod))
+    if not plans:
         return rows
-    anchors = {(r["session"], r["serial"]): r for r in rows if r["combat"]}
     folders = {s.name: s for s in sessions}
-    replacements = {}
     files = {}
     duplicates = set()
     for folder in sessions:
@@ -282,22 +384,11 @@ def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, 
     client = decoder = None
     archive = room_replay.archive_for(run)
     with ExitStack() as stack:
-        for floor, attempts in ledger.items():
+        for plan in plans:
             check()
-            attempt = combat_actions.final_attempt(attempts)
-            if not attempt:
+            floor, attempt, anchors = plan.floor, plan.attempt, plan.anchors
+            if plan.invalid or not mod or not anchors:
                 continue
-            # Don't attribute a compound transition to its first action if
-            # preparation, verification, or any intermediate evaluation fails.
-            seen = set()
-            for action in attempt["actions"]:
-                key = _key(action)
-                if key in seen and key not in anchors:
-                    errors.append(f"第 {floor} 层第 {action['round']} 回合缺少连续操作的实战画面，当前版本无法复盘该组。")
-                if key in seen and key in anchors:
-                    row = anchors[key]
-                    replacements[row["id"]] = [dict(row, incomplete_group=True)]
-                seen.add(key)
             try:
                 if decoder is None:
                     decoder = review.RecordingBackend(mod)
@@ -306,16 +397,18 @@ def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, 
                     return _render(decoder, folders[row["session"]], row["serial"], frame, {"action": idx},
                                    row.get("_unmatched_result") or {}, character)
 
-                replacements.update(combat_observations.classify(attempt, anchors, files, decoder, render_pick))
+                edits = combat_observations.classify(attempt, anchors, files, decoder, render_pick)
+                plan.auxiliary = {name: changed[0] for name, changed in edits.items()}
             except (OSError, ValueError, KeyError, TypeError, RuntimeError, IndexError) as exc:
                 errors.append(f"第 {floor} 层自动变化或选牌过程无法核实（{exc}）。")
                 if decoder is None:
                     continue
             try:
-                attempt = combat_replay.prepare_queued_potions(attempt, advisor / "frames")
-                groups = _groups(attempt, anchors)
-                if not groups:
+                groups = plan.anchored_gaps()
+                gaps = list(plan.gaps())
+                if not groups and not gaps:
                     continue
+                attempt = combat_replay.prepare_queued_potions(attempt, advisor / "frames")
                 if not archive or not room_replay.available(run, replay_dir):
                     raise ValueError("缺少存档或重放引擎")
                 candidates = combat_replay.find_combat_checkpoint(archive, attempt["act"], floor)
@@ -324,7 +417,7 @@ def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, 
                 if backend is None:
                     backend = review.SpireNetBackend(mod, advisor / "models")
                 engine = backend.prepare(character)
-                progress(f"正在核对第 {floor} 层连续操作…")
+                progress(f"正在核对第 {floor} 层战斗操作…")
                 if client is None:
                     config = bridge._resolve_combat_engine(review.HERE.parent, replay_dir)
                     if desktop:
@@ -347,33 +440,8 @@ def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, 
                     except ValueError:
                         if save == candidates[-1]:
                             raise
-                steps = baseline["stepFrames"]
-                verified = {}
-                for key, offsets in groups.items():
-                    check()
-                    anchor = anchors[key]
-                    try:
-                        if anchor["floor"] != floor:
-                            raise ValueError("实战楼层不符")
-                        _verify_group(offsets, frames, attempt["actions"], anchor, files,
-                                      anchors=anchors, steps=steps, spans=spans, decoder=decoder,
-                                      end_relic_verified=_end_relic_verified(attempt, baseline))
-                        verified[key] = offsets
-                    except Exception as exc:
-                        errors.append(f"第 {floor} 层第 {anchor['round']} 回合未补算，已保留原记录（{exc}）。")
-                missing = {spans[i][0] for offsets in verified.values() for i in offsets[1:]}
-                peeks = _peek_steps(attempt["actions"], frames, spans, anchors, files, verified)
-                contexts = combat_replay.build_turn_contexts(
-                    engine, steps, capture_steps=missing, peek_steps=peeks) if missing else {}
-                for key, offsets in verified.items():
-                    check()
-                    anchor = anchors[key]
-                    try:
-                        replacements[anchor["id"]] = _expand(
-                            anchor, offsets, attempt, frames, steps, spans, contexts, backend, decoder,
-                            folders[key[0]], character, check)
-                    except Exception as exc:
-                        errors.append(f"第 {floor} 层第 {anchor['round']} 回合未补算，已保留原记录（{exc}）。")
+                _resolve(plan, attempt, groups, gaps, baseline, frames, spans, files, folders,
+                         backend, decoder, character, check)
             except Exception as exc:
-                errors.append(f"第 {floor} 层未补算，已保留原逐手记录（{exc}）。")
-    return [item for row in rows for item in replacements.get(row["id"], [row])]
+                plan.failures.update(dict.fromkeys(set(range(len(plan.actions))) - plan.resolved.keys(), str(exc)))
+    return combat_ledger.merge(rows, plans, errors)

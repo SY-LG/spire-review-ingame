@@ -1,4 +1,4 @@
-"""Reconstruct completed room choices before handing a recorded map to the player."""
+"""Reconstruct completed room choices before handing control back to the player."""
 from collections import Counter
 
 from route_branches import _exits
@@ -25,6 +25,50 @@ def _deck(frame, s, vocab):
     return cards
 
 
+def _inventory(frame, s, vocab):
+    relics = [_name(vocab, "relic", r[s.RelicCol.RELIC_ID]) for r in frame.table(s.Table.RELICS)
+              if r[s.RelicCol.ZONE] == s.ItemZone.OWNED]
+    return dict(deck=[dict(id=name, upgrade=level) for name, level in _deck(frame, s, vocab).elements()],
+                relics=relics)
+
+
+def expected_rest(frame, s, vocab):
+    """Match the remaining legal choices, including the option to leave early."""
+    options = frame.table(s.Table.OPTIONS)
+    choices = []
+    proceed = False
+    for action in frame.table(s.Table.ACTIONS):
+        verb = action[s.ActionCol.VERB]
+        if verb == s.Verb.PROCEED:
+            proceed = True
+        elif verb == s.Verb.CHOOSE_OPTION:
+            i = int(action[s.ActionCol.SRC_ROW])
+            if action[s.ActionCol.SRC_TABLE] != s.Table.OPTIONS or not 0 <= i < len(options):
+                raise ValueError("火堆选项来源不明确。")
+            choices.append(_name(vocab, "rest_option", options[i][s.OptionCol.KEY_ID]))
+    if (not choices and not proceed) or len(choices) != len(set(choices)):
+        raise ValueError("无法核实剩余的火堆选项。")
+    return dict(restOptions=choices, restCanProceed=proceed, **_inventory(frame, s, vocab))
+
+
+def entry_counters(frame, s, vocab):
+    """Only the first verified room observation can supply unsaved activation states."""
+    digest = getattr(frame, "relic_digest", None)
+    if not digest or len(digest) != 64:
+        return []
+    c = s.RelicCol
+    result = []
+    for r in frame.table(s.Table.RELICS):
+        if (r[c.ZONE] != s.ItemZone.OWNED or r[c.COUNTER] < 0
+                or int(r[c.FLAGS]) & (s.RelicFlag.MELTED | s.RelicFlag.USED_UP)):
+            continue
+        status = vocab.name("enum:RelicStatus", int(r[c.STATUS]))
+        if status in ("Normal", "Active"):
+            result.append(dict(pos=int(r[c.POS]), id=_name(vocab, "relic", r[c.RELIC_ID]),
+                               counter=int(r[c.COUNTER]), status=status))
+    return result
+
+
 def expected_map(frame, s, vocab):
     # A curve point can be a forced single exit. A route decision has at least two.
     exits = _exits(frame, s, minimum=1)
@@ -38,11 +82,8 @@ def expected_map(frame, s, vocab):
     travel_count = sum(a[s.ActionCol.VERB] == s.Verb.TRAVEL for a in frame.table(s.Table.ACTIONS))
     if not exits or set(exits.values()) != reachable or len(choices) != travel_count:
         raise ValueError("无法核实实录地图上可选择的全部路线。")
-    relics = [_name(vocab, "relic", r[s.RelicCol.RELIC_ID]) for r in frame.table(s.Table.RELICS)
-              if r[s.RelicCol.ZONE] == s.ItemZone.OWNED]
     return dict(mapX=current[0][0], mapY=current[0][1], mapChoices=[dict(x=x, y=y) for x, y in sorted(choices)],
-                deck=[dict(id=name, upgrade=level) for name, level in _deck(frame, s, vocab).elements()],
-                relics=relics)
+                **_inventory(frame, s, vocab))
 
 
 def floor_stats(run, floor):
@@ -69,16 +110,24 @@ def confirmed_cards(records, start, end, s, vocab):
         raise ValueError("无法确认实际提交的选牌操作。")
     c = s.CardCol
     marked = [row for row in confirmed[0].table(s.Table.CARDS) if row[c.ZONE] == s.Zone.CHOICE and row[c.SEL_COUNT]]
-    if not marked or any(r[c.SEL_COUNT] != 1 for r in marked) or len(marked) != confirmed[0].gvals[s.G.SEL_COUNT]:
+    # Identical copies share one row. The confirmation counts cards, not rows.
+    if (not marked or any(not 0 < r[c.SEL_COUNT] <= r[c.COUNT] for r in marked)
+            or sum(int(r[c.SEL_COUNT]) for r in marked) != confirmed[0].gvals[s.G.SEL_COUNT]):
         raise ValueError("确认画面与实录选牌数量不一致。")
-    cards = [dict(id=_name(vocab, "card", r[c.CARD_ID]), upgrade=int(r[c.UPGRADE_LEVEL])) for r in marked]
+    cards = [dict(id=_name(vocab, "card", r[c.CARD_ID]), upgrade=int(r[c.UPGRADE_LEVEL]))
+             for r in marked for _ in range(int(r[c.SEL_COUNT]))]
     return dict(cards=cards, subLabel=cards[0]["id"], subUpgrade=cards[0]["upgrade"])
 
 
 def rest_step(frame, src_row, after, pick, s, vocab):
     option = frame.table(s.Table.OPTIONS)[src_row]
     name = _name(vocab, "rest_option", option[s.OptionCol.KEY_ID])
-    if name == "SMITH":
+    if name == "COOK":
+        before, result = _deck(frame, s, vocab), _deck(after, s, vocab)
+        removed = Counter((card["id"], card["upgrade"]) for card in pick.get("cards", ()))
+        if not removed or before - result != removed or result - before:
+            raise ValueError("火堆实际移除的卡牌与确认记录不一致。")
+    elif name == "SMITH":
         before, result = _deck(frame, s, vocab), _deck(after, s, vocab)
         if len(pick.get("cards", [])) != 1:
             raise ValueError("缺少火堆升级确认记录。")

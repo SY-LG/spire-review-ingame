@@ -473,8 +473,8 @@ def rebuild_advisor_context(
                 }
 
             if target_seq:
-                # The original scan is immediately BEFORE the whole group. Add
-                # only its proven actions before the requested one, exactly once.
+                # A scan before a burst or immediately after an unobserved
+                # opening is a boundary only. The host verifies its direction.
                 from practice_burst import verified_prefix
                 try:
                     tail, target_body_sha = verified_prefix(
@@ -482,9 +482,9 @@ def rebuild_advisor_context(
                     )
                 except (OSError, RuntimeError, TypeError, ValueError, IndexError, KeyError) as exc:
                     return {"ok": False, "error": f"无法核实连续操作的推理历史：{exc}"}
-                # The first real input after a verified auto peek has no
-                # additional prefix. Its replayed body must still be checked.
-                if not target_body_sha or (not tail and not extracted.get("targetAutomatic")):
+                # An unobserved first action has no preceding combat inputs.
+                # Its live body is checked even when the prefix is empty.
+                if not target_body_sha or (not tail and target_seq != 1 and not extracted.get("targetAutomatic")):
                     return {"ok": False, "error": "缺少连续操作的推理画面。"}
                 if any(parse_obs_hashes(item["raw"]) != (frame_vocab_hash, frame_catalog_hash) for item in tail):
                     return {"ok": False, "error": "补算画面与录制使用的词表或目录不一致。"}

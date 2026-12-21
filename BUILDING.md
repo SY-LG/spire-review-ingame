@@ -32,7 +32,7 @@ python .\tools\package_windows.py `
     --dotnet-runtime $runtime
 ```
 
-构建成功后，安装包位于 `dist/SpireReview-InGame-v0.14.2-dev.zip`。构建依赖的游戏文件和词表留在本机，安装时从已有的游戏和 Advisor 准备。
+构建成功后，安装包位于 `dist/SpireReview-InGame-v0.14.3-dev.zip`。构建依赖的游戏文件和词表留在本机，安装时从已有的游戏和 Advisor 准备。
 
 打包脚本从 `SpireReviewInGame/SpireReviewInGame.json` 读取版本号。`SpireReviewInGame.csproj` 的 `<Version>`、README、本文的安装包名和 `CHANGELOG.md` 应与清单一致。`dev` 分支的版本号保留 `-dev` 后缀。
 

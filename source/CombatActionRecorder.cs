@@ -19,6 +19,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Rooms;
@@ -36,7 +37,7 @@ namespace SpireReviewInGame;
 internal sealed class CombatActionRecorder : IDisposable
 {
     private const string PatchId = "SpireReview.CombatActions";
-    private const int SchemaVersion = 1;
+    private const int SchemaVersion = 3;
     private static CombatActionRecorder? _active;
 
     private readonly Harmony _harmony = new(PatchId);
@@ -63,6 +64,7 @@ internal sealed class CombatActionRecorder : IDisposable
     private int _combatIndex;
     private long _seq;
     private PlayerChoiceSynchronizer? _boundChoiceSync;
+    private CombatRelicRecorder? _bar;
 
     private static readonly FieldInfo? StartTimeField =
         AccessTools.Field(typeof(RunManager), "_startTime");
@@ -85,6 +87,7 @@ internal sealed class CombatActionRecorder : IDisposable
         try
         {
             PatchAll();
+            CombatManager.Instance.CombatSetUp += OnCombatSetUp;
             CombatManager.Instance.CombatBegan += OnCombatBegan;
             CombatManager.Instance.CombatWon += OnCombatWon;
             CombatManager.Instance.CombatEnded += OnCombatEnded;
@@ -104,6 +107,10 @@ internal sealed class CombatActionRecorder : IDisposable
         var post = AccessTools.Method(typeof(AdvisorClient), nameof(AdvisorClient.Post));
         if (post is not null)
             _harmony.Patch(post, prefix: new HarmonyMethod(typeof(CombatActionRecorder), nameof(FramePrefix)));
+
+        var draw = AccessTools.Method(typeof(Hook), nameof(Hook.AfterModifyingHandDraw));
+        if (draw is not null)
+            _harmony.Patch(draw, prefix: new HarmonyMethod(typeof(CombatActionRecorder), nameof(HandDrawPrefix)));
 
         var launch = AccessTools.Method(typeof(RunManager), nameof(RunManager.Launch));
         if (launch is not null)
@@ -144,6 +151,7 @@ internal sealed class CombatActionRecorder : IDisposable
 
     private void OnRunLaunched()
     {
+        StopRelics();
         lock (_gate)
         {
             _attemptId = "";
@@ -153,6 +161,14 @@ internal sealed class CombatActionRecorder : IDisposable
         TryBindChoiceSync();
     }
 
+    private static void HandDrawPrefix(ICombatState __0, IEnumerable<AbstractModel> __1)
+    {
+        var recorder = Volatile.Read(ref _active);
+        if (recorder is { Enabled: true, _bar: { } bar } && !PracticeSandbox.IsIsolated &&
+            __1 is IReadOnlyCollection<AbstractModel> modifiers)
+            Safe(() => bar.HandDrawModified(__0, modifiers));
+    }
+
     private static void FramePrefix(Request __0)
     {
         var recorder = Volatile.Read(ref _active);
@@ -160,9 +176,38 @@ internal sealed class CombatActionRecorder : IDisposable
             return;
         recorder._session = (string?)__0.Header["game"] ?? "";
         recorder._serial = __0.Serial;
+        if (recorder._enabled && recorder._bar != null && recorder._attemptId.Length != 0)
+            Safe(recorder.RecordRelicChanges);
     }
 
-    private void OnCombatBegan(CombatState _)
+    private void StopRelics()
+    {
+        _bar?.Dispose();
+        _bar = null;
+    }
+
+    private void OnCombatSetUp(CombatState combat) => Safe(() =>
+    {
+        StopRelics();
+        if (_enabled && !PracticeSandbox.IsIsolated && combat.Players.Count == 1)
+            _bar = new CombatRelicRecorder(combat, combat.Players[0]);
+    });
+
+    private void RecordRelicChanges()
+    {
+        if (_session.Length == 0 || _serial <= 0 || _bar?.TakeEvents() is not { } changes) return;
+        var manager = RunManager.Instance;
+        var run = manager?.DebugOnlyGetState();
+        if (run == null) return;
+        WriteRecord(new
+        {
+            schema = SchemaVersion, type = "relic_bar", attempt = _attemptId,
+            seed = run.Rng.StringSeed, start = RunStarted(manager), floor = run.TotalFloor,
+            session = _session, serial = _serial, events = changes
+        });
+    }
+
+    private void OnCombatBegan(CombatState combat)
     {
         Safe(() =>
         {
@@ -191,6 +236,8 @@ internal sealed class CombatActionRecorder : IDisposable
             _serial = 0;
             RelicEvidence? evidence = null;
             try { evidence = RelicEvidence.Capture(player); } catch { }
+            object? relicStart = null;
+            Safe(() => relicStart = _bar?.Begin(combat));
             WriteRecord(new
             {
                 schema = SchemaVersion,
@@ -209,6 +256,7 @@ internal sealed class CombatActionRecorder : IDisposable
                 serial = preCombatSerial,
                 time = DateTime.UtcNow.Ticks,
                 relicEvidence = evidence,
+                relicStart,
             });
         });
     }
@@ -219,6 +267,7 @@ internal sealed class CombatActionRecorder : IDisposable
 
     private void RecordCombatEnd(bool won)
     {
+        StopRelics();
         Safe(() =>
         {
             if (!_enabled)
@@ -617,6 +666,8 @@ internal sealed class CombatActionRecorder : IDisposable
         Interlocked.CompareExchange(ref _active, null, this);
         try
         {
+            CombatManager.Instance.CombatSetUp -= OnCombatSetUp;
+            StopRelics();
             CombatManager.Instance.CombatBegan -= OnCombatBegan;
             CombatManager.Instance.CombatWon -= OnCombatWon;
             CombatManager.Instance.CombatEnded -= OnCombatEnded;
