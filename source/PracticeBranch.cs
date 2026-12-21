@@ -584,11 +584,21 @@ internal static class PracticeBranch
 
     private static void ApplyDisabledMeltedRelics(RunState state, List<PracticeMeltedSlot> disabledMelted)
     {
-        if (disabledMelted.Count == 0)
-            return;
         if (state.Players.Count == 0)
+        {
+            if (disabledMelted.Count == 0)
+                return;
             throw new InvalidOperationException("无法恢复熔化遗物状态：玩家列表为空。");
+        }
         var relics = state.Players[0].Relics;
+        foreach (var relic in relics)
+        {
+            // LavaRock.HasTriggered is persisted in .save, but its setter in STS2 v0.115.0
+            // does not restore RelicStatus.Disabled after deserialization.
+            if (relic is MegaCrit.Sts2.Core.Models.Relics.LavaRock { HasTriggered: true } &&
+                relic.Status == RelicStatus.Normal)
+                SetRelicStatus(relic, RelicStatus.Disabled);
+        }
         foreach (var slot in disabledMelted)
         {
             if (slot.Pos < 0 || slot.Pos >= relics.Count)
