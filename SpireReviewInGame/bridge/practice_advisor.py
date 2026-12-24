@@ -1,6 +1,8 @@
 """Practice-branch SpireAdvisor context prefix extraction & isolated TCP RPC replay."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from pathlib import Path
 import socket
@@ -133,6 +135,8 @@ def extract_floor_prefix(
     advisor_dir: Path | None = None,
     advisor_mod: Path | None = None,
     burst: bool = False,
+    run_path: Path | None = None,
+    prepared=None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Extract the strict current-TOTAL_FLOOR effective non-peek prefix before target_serial.
 
@@ -149,32 +153,48 @@ def extract_floor_prefix(
         return None, "缺少目标录制会话或帧序号，无法提取楼层前缀。"
 
     adv_dir = advisor_dir if advisor_dir is not None else review.ADVISOR
-    adv_mod = advisor_mod if advisor_mod is not None else review.search_game()
-    if adv_mod is None:
+    adv_mod = advisor_mod or (review.search_game() if prepared is None else None)
+    if adv_mod is None and prepared is None:
         return None, "未找到 SpireAdvisor 安装目录，无法解析录制帧。"
 
     folder = adv_dir / "frames" / advisor_session
-    if not folder.is_dir():
-        return None, f"找不到录制帧目录：{advisor_session}。"
-
-    entries = review.frame_files(folder)
+    if run_path is not None or prepared is not None:
+        import run_journal
+        try:
+            journal = prepared.plan if prepared else run_journal.load(review.OUTPUT, review.read_json(run_path))
+            meta = journal.frames.get((advisor_session, target_serial))
+            if not meta or meta.get("floor") != floor or not journal.active(meta):
+                return None, "目标帧不在已核实的本局主线上，无法接手实时推理。"
+            entries = prepared.entries.get(advisor_session, ()) if prepared else journal.entries(folder)
+            present = {e[1] for e in entries}
+            if any(n <= target_serial and n not in present and event.get("floor") == floor
+                   for (name, n), event in journal.frames.items() if name == advisor_session):
+                return None, "本层存在无法核实的原始推理请求，已关闭本次实时推理。"
+        except (OSError, ValueError) as exc:
+            return None, str(exc)
+    else:
+        if not folder.is_dir():
+            return None, f"找不到录制帧目录：{advisor_session}。"
+        entries = review.frame_files(folder)
     if not entries:
         return None, f"录制帧目录为空：{advisor_session}。"
 
-    backend = review.RecordingBackend(adv_mod)
+    backend = prepared.backend if prepared else review.RecordingBackend(adv_mod)
     schema = backend.schema
     vocab = backend.vocab()
-    logs = review.picked_actions(adv_dir, [folder])
-    raw_by_serial = {ser: path.read_bytes() for path, ser, _, _ in entries}
+    if prepared is None:
+        logs = review.picked_actions(adv_dir, [folder])
+        decisions = review.recorded_decisions(folder, entries, backend, logs, vocab=vocab)
+        raw_by_serial = {ser: path.read_bytes() for path, ser, _, _ in entries if ser <= target_serial}
+    else:
+        logs, decisions, raw_by_serial = prepared.advisor[advisor_session]
     expected_non_auto_serials = {ser for _, ser, _, auto in entries if not auto and ser <= target_serial}
 
     # First pass: collect decoded stream up to target_serial and verify target frame itself.
     stream: list[dict[str, Any]] = []
     seen_decoded_serials: set[int] = set()
     target_row: dict[str, Any] | None = None
-    for serial, _, automatic, frame, actual, chosen in review.recorded_decisions(
-        folder, entries, backend, logs, vocab=vocab
-    ):
+    for serial, _, automatic, frame, actual, chosen in decisions:
         if serial > target_serial:
             break
         seen_decoded_serials.add(int(serial))
@@ -346,6 +366,31 @@ def _norm_char(name: str | None) -> str:
     return s
 
 
+def _prefix_digest(items, model, flags):
+    # Verify exactly the history we actually armed, including an empty SL prefix.
+    digest = hashlib.sha256(json.dumps([model, flags]).encode())
+    for item in items:
+        digest.update(struct.pack("<Ii", len(item["raw"]), int(item["chosen"])))
+        digest.update(item["raw"])
+    return digest.hexdigest()
+
+
+def _practice_tail(history, prefix, episode, hashes, backend):
+    """Only completed player actions from this practice, never later original-run actions."""
+    if not isinstance(history, list) or not 1 <= len(history) <= 256:
+        raise ValueError("缺少连续的练习历史。")
+    result = []
+    for index, item in enumerate(history, prefix + 1):
+        raw = base64.b64decode(item["frame"], validate=True)
+        if parse_obs_hashes(raw) != hashes or struct.unpack_from("<II", raw, 20) != (episode, index):
+            raise ValueError("练习画面的词表、对局或步骤不一致。")
+        chosen = item["chosen"]
+        if type(chosen) is not int or not 0 <= chosen < backend.decode(raw).n_actions:
+            raise ValueError("练习动作不在当时可用的选项中。")
+        result.append(dict(raw=raw, chosen=chosen))
+    return result
+
+
 def rebuild_advisor_context(
     *,
     host: str,
@@ -360,6 +405,7 @@ def rebuild_advisor_context(
     target_seq: int = 0,
     attempt_id: str = "",
     zero_prefix: bool = False,
+    recovery: dict | None = None,
     timeout_sec: float = 30.0,
     advisor_dir: Path | None = None,
     advisor_mod: Path | None = None,
@@ -390,6 +436,7 @@ def rebuild_advisor_context(
             advisor_dir=advisor_dir,
             advisor_mod=advisor_mod,
             burst=bool(target_seq),
+            run_path=run_path if advisor_dir is None else None,
         )
         if err or extracted is None:
             return {"ok": False, "error": err or "前缀提取失败。"}
@@ -430,7 +477,7 @@ def rebuild_advisor_context(
             catalog_hash = hello.get("catalog_hash")
 
             if not srv_char or srv_char != expected_char:
-                if sel_mode == "auto":
+                if sel_mode == "auto" and recovery is None:
                     sw_resp = cli.call({
                         "op": "select_model",
                         "id": req_id,
@@ -489,6 +536,14 @@ def rebuild_advisor_context(
                 if any(parse_obs_hashes(item["raw"]) != (frame_vocab_hash, frame_catalog_hash) for item in tail):
                     return {"ok": False, "error": "补算画面与录制使用的词表或目录不一致。"}
                 prefix_items = prefix_items + tail
+
+            digest = _prefix_digest(prefix_items, model_file, reset_flags)
+            if recovery is not None:
+                if (not model_file or recovery.get("prefix") != digest or not srv_vocab or not srv_catalog):
+                    return {"ok": False, "error": "原始练习历史或模型无法核实，已暂停实时建议。"}
+                backend = review.RecordingBackend(advisor_mod or review.search_game())
+                prefix_items += _practice_tail(recovery["history"], len(prefix_items), live_episode,
+                                               (srv_vocab, srv_catalog), backend)
 
             # 2. reset isolated practiceGame slot
             slot_touched = True
@@ -567,6 +622,7 @@ def rebuild_advisor_context(
                 "practiceGame": practice_game,
                 "liveEpisode": live_episode,
                 "prefixCount": len(prefix_items),
+                "prefixDigest": digest,
                 "targetBodySha": target_body_sha,
                 "lastAction": prev_action,
                 "lastStepId": prev_step_id if prev_step_id is not None else 0,

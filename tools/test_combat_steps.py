@@ -55,6 +55,14 @@ class AlignmentTests(unittest.TestCase):
     def validate(self):
         return cs._validated_frames(self.base, self.attempt, None, self.decoder)
 
+    def test_full_interval_is_a_checked_input_even_without_an_exact_frame(self):
+        proof = dict(matched=0, skipped_shared=0, mismatched=[], transient_relic=1, trigger_resets=1)
+        with patch.object(cs.combat_replay, "verify_frame_digests", return_value=proof):
+            self.validate()
+            proof["trigger_resets"] = 0
+            with self.assertRaisesRegex(ValueError, "缺少实战局面校验"):
+                self.validate()
+
     def test_many_to_one_and_last_shared_group(self):
         frames, spans = self.validate()
         self.assertEqual(spans, [range(3), range(3, 4), range(4, 5)])

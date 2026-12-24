@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -13,6 +15,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import verify_practice_runs as vpr
+import practice_verify
 
 
 class _FakeSchema:
@@ -106,6 +109,49 @@ def _write_minimal_run(root: Path, name: str = "1700000000.run") -> tuple[Path, 
     return run_path, ckpt_dir, sess_dir
 
 
+# Hand-built observations for validator unit tests, never a production recording source.
+def _load_reward_records_for_run(reward_log_path: Path | None, run: dict) -> list[dict[str, Any]]:
+    """Load all reward-actions.jsonl records matching run (seed, start_time) once per run."""
+    if reward_log_path is None or not reward_log_path.is_file():
+        return []
+    seed = str(run.get("seed") or "")
+    start = run.get("start_time")
+    out: list[dict[str, Any]] = []
+    with reward_log_path.open("r", encoding="utf-8-sig") as stream:
+        for raw in stream:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict) or rec.get("type") == "frame":
+                continue
+            rec_seed = rec.get("seed") if "seed" in rec else rec.get("Seed")
+            if seed and rec_seed != seed:
+                continue
+            rec_start = rec.get("start") if "start" in rec else rec.get("Started")
+            if start is not None and rec_start not in (None, 0, start):
+                continue
+            out.append(rec)
+    return out
+
+
+def _fixture_recording(path, run, root, backend):
+    sessions = vpr.review.find_sessions(run, path, root)
+    advisor = {}
+    for folder in sessions:
+        entries = vpr.review.frame_files(folder)
+        logs = vpr.review.picked_actions(root.parent, [folder])
+        advisor[folder.name] = logs, list(vpr.review.recorded_decisions(
+            folder, entries, backend, logs, vocab=backend.vocab())), {}
+    actions = vpr.review.OUTPUT / "combat-actions.jsonl"
+    claims = _load_reward_records_for_run(vpr.review.OUTPUT / "reward-actions.jsonl", run)
+    return SimpleNamespace(sessions=sessions, advisor=advisor, ledger=SimpleNamespace(claims=claims),
+                           by_floor=practice_verify.combat_actions.load(actions, run) if actions.is_file() else {})
+
+
 class VerifyPracticeRunsTests(unittest.TestCase):
     def setUp(self):
         self._ci_tmp = tempfile.TemporaryDirectory()
@@ -118,6 +164,7 @@ class VerifyPracticeRunsTests(unittest.TestCase):
         self._adv_patch = mock.patch.object(vpr.review, "ADVISOR", self._adv_dir)
         self._out_patch.start()
         self._adv_patch.start()
+        self.enterContext(mock.patch.object(practice_verify, "Recording", _fixture_recording))
 
     def tearDown(self):
         self._adv_patch.stop()
@@ -139,13 +186,13 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "expectedState": {"floor": 5, "deckCount": 10},
             }
             out_json = root / "report.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Treasure.bin", 100, "TREASURE", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[(100, None, False, _FakeFrame(5, 9), True, 0)]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", return_value=bad_spec):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", return_value=bad_spec):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
@@ -167,13 +214,13 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "advisorSerial": 101,  # Wrong serial on same floor (requested 100)
                 "expectedState": {"floor": 5},
             }
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Treasure.bin", 100, "TREASURE", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[(100, None, False, _FakeFrame(5, 9), True, 0)]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", return_value=wrong_frame_spec):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", return_value=wrong_frame_spec):
                 res = vpr.verify_run(run_path, _FakeBackend(), frames_root=root / "frames", archive_dir=ckpt_dir)
             self.assertEqual(res["verified"], {})
             self.assertEqual(res["handoff_failed"].get("TREASURE"), 1)
@@ -207,14 +254,14 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "expectedState": {"floor": 5},
             }
             fake_prefix = {"targetSerial": 100, "targetKind": "TREASURE", "floor": 5, "character": "DEFECT", "prefix": []}
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Treasure.bin", 100, "TREASURE", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[(100, None, False, _FakeFrame(5, 9), True, 0)]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", return_value=bad_ckpt_spec), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", return_value=(fake_prefix, None)):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", return_value=bad_ckpt_spec), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", return_value=(fake_prefix, None)):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -235,8 +282,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             rej_spec = {"ok": False, "error": "第 6 层前序卡牌奖励包含重随操作，当前版本暂不支持。"}
             fake_prefix = {"targetSerial": 100, "targetKind": "TREASURE", "floor": 5, "character": "DEFECT", "prefix": []}
             out_json = root / "ok.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Treasure.bin", 100, "TREASURE", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
@@ -248,8 +295,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                          (101, None, False, _FakeFrame(6, 7), True, 0),
                      ],
                  ), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[good_spec, rej_spec]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", return_value=(fake_prefix, None)):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[good_spec, rej_spec]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", return_value=(fake_prefix, None)):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             self.assertEqual(rc, 0)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
@@ -265,13 +312,13 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             run_path, ckpt_dir, sess_dir = _write_minimal_run(root)
             unknown_rej = {"ok": False, "error": "完全未知的异常拒绝"}
             out_json = root / "allrej.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Treasure.bin", 100, "TREASURE", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[(100, None, False, _FakeFrame(5, 9), True, 0)]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", return_value=unknown_rej):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", return_value=unknown_rej):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
@@ -296,14 +343,14 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "expectedState": {"floor": 5},
             }
             fake_prefix = {"targetSerial": 100, "targetKind": "TREASURE", "floor": 5, "character": "DEFECT", "prefix": []}
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Treasure.bin", 100, "TREASURE", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[(100, None, False, _FakeFrame(5, 9), True, 0)]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", return_value=bad_spec), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", return_value=(fake_prefix, None)):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", return_value=bad_spec), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", return_value=(fake_prefix, None)):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -325,8 +372,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             # Frame 101 has prior logged frame 100 on floor 5, but prefix extractor erroneously returns empty prefix=[]!
             prefix_100 = {"targetSerial": 100, "targetKind": "TREASURE", "floor": 5, "character": "DEFECT", "prefix": []}
             prefix_101_empty = {"targetSerial": 101, "targetKind": "TREASURE", "floor": 5, "character": "DEFECT", "prefix": []}
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Treasure.bin", 100, "TREASURE", False),
@@ -337,8 +384,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (100, None, False, _FakeFrame(5, 9), True, 0),
                      (101, None, False, _FakeFrame(5, 9), True, 2),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(prefix_100, None), (prefix_101_empty, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(prefix_100, None), (prefix_101_empty, None)]):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -360,9 +407,9 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             }
             p100 = {"targetSerial": 100, "targetKind": "TREASURE", "floor": 5, "character": "DEFECT", "prefix": []}
             p101 = {"targetSerial": 101, "targetKind": "MAP", "floor": 5, "character": "DEFECT", "prefix": [{"serial": 100, "chosen": 0}]}
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.combat_actions, "load", return_value={}), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.combat_actions, "load", return_value={}), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Treasure.bin", 100, "TREASURE", False),
@@ -373,8 +420,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (100, None, False, _FakeFrame(5, 9, actions=[[14]]), True, 0),
                      (101, None, False, _FakeFrame(5, 1, actions=[[11]]), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_empty]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_empty]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -397,9 +444,9 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             }
             p100 = {"targetSerial": 100, "targetKind": "REWARD", "floor": 5, "character": "DEFECT", "prefix": []}
             p101 = {"targetSerial": 101, "targetKind": "REWARD", "floor": 5, "character": "DEFECT", "prefix": [{"serial": 100, "chosen": 0}]}
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.combat_actions, "load", return_value={}), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.combat_actions, "load", return_value={}), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Reward.bin", 100, "REWARD", False),
@@ -410,8 +457,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (100, None, False, _FakeFrame(5, 4, actions=[[5]]), True, 0),
                      (101, None, False, _FakeFrame(5, 4, actions=[[11]]), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_missing_dp]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_missing_dp]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -440,15 +487,15 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             fake_combat_by_floor = {
                 5: [{"attempt": "a1", "actions": [{"seq": 1, "round": 1, "verb": "use_potion", "session": "sess-1", "serial": 99}]}]
             }
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.combat_actions, "load", return_value=fake_combat_by_floor), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.combat_actions, "load", return_value=fake_combat_by_floor), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Treasure.bin", 100, "TREASURE", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[(100, None, False, _FakeFrame(5, 9), True, 0)]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[good_treasure, bad_turn_spec]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p99_map, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[good_treasure, bad_turn_spec]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p99_map, None)]):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -484,8 +531,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "targetSerial": 102, "targetKind": "MAP", "floor": 5, "character": "DEFECT",
                 "prefix": [{"serial": 100, "chosen": 0}, {"serial": 101, "chosen": 0}],
             }
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Treasure.bin", 100, "TREASURE", False),
@@ -498,8 +545,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (101, None, False, _FakeFrame(5, 9, actions=[[5, 0]], potions=[[42, 0]]), True, 0),
                      (102, None, False, _FakeFrame(5, 1, actions=[[11, 0]]), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101, spec_102_reversed]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None), (p102, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101, spec_102_reversed]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None), (p102, None)]):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -541,15 +588,15 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             p100 = {"targetSerial": 100, "targetKind": "TREASURE", "floor": 5, "character": "DEFECT", "prefix": []}
             p200_combat = {"targetSerial": 200, "targetKind": "COMBAT", "floor": 5, "character": "DEFECT", "prefix": []}
             out_json = root / "turn_fail.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.combat_actions, "load", return_value=fake_combat_by_floor), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.combat_actions, "load", return_value=fake_combat_by_floor), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Treasure.bin", 100, "TREASURE", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[(100, None, False, _FakeFrame(5, 9), True, 0)]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[good_treasure, t1_dropped_ho, t2_corrupted]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p200_combat, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[good_treasure, t1_dropped_ho, t2_corrupted]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p200_combat, None)]):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
@@ -597,15 +644,15 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             p100 = {"targetSerial": 100, "targetKind": "TREASURE", "floor": 5, "character": "DEFECT", "prefix": []}
             p205 = {"targetSerial": 205, "targetKind": "CARD_SELECT", "floor": 5, "character": "DEFECT", "prefix": []}
             out_json = root / "deg_ok.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.combat_actions, "load", return_value=fake_combat_by_floor), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.combat_actions, "load", return_value=fake_combat_by_floor), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Treasure.bin", 100, "TREASURE", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[(100, None, False, _FakeFrame(5, 9), True, 0)]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[good_treasure, t1_degraded, t2_pending]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p205, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[good_treasure, t1_degraded, t2_pending]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p205, None)]):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             self.assertEqual(rc, 0)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
@@ -633,8 +680,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             }
             p100 = {"targetSerial": 100, "targetKind": "TREASURE", "floor": 5, "character": "DEFECT", "prefix": []}
             p101 = {"targetSerial": 101, "targetKind": "MAP", "floor": 5, "character": "DEFECT", "prefix": [{"serial": 100, "chosen": 0}]}
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Treasure.bin", 100, "TREASURE", False),
@@ -645,8 +692,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (100, None, False, _FakeFrame(5, 9, actions=[[14]]), True, 0),
                      (101, None, False, _FakeFrame(5, 1, actions=[[11]]), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_extra]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_extra]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -664,14 +711,14 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "expectedState": {"floor": 5},
             }
             p100 = {"targetSerial": 100, "targetKind": "COMBAT", "floor": 5, "character": "DEFECT", "prefix": []}
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00100-Combat.bin", 100, "COMBAT", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[(100, None, False, _FakeFrame(5, 2), True, 0)]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", return_value=bad_combat_spec), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", return_value=(p100, None)):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", return_value=bad_combat_spec), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", return_value=(p100, None)):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -695,8 +742,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             }
             p100 = {"targetSerial": 100, "targetKind": "REWARD", "floor": 5, "character": "DEFECT", "prefix": []}
             p101 = {"targetSerial": 101, "targetKind": "REWARD", "floor": 5, "character": "DEFECT", "prefix": [{"serial": 100, "chosen": 0}]}
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Reward.bin", 100, "REWARD", False),
@@ -707,8 +754,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (100, None, False, _FakeFrame(5, 4, actions=[[5, 0]], potions=[[42, 0]]), True, 0),
                      (101, None, False, _FakeFrame(5, 4, actions=[[11, 0]]), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_wrong_pot]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_wrong_pot]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -746,17 +793,17 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "expectedState": {"floor": 5},
             }
             p101 = {"targetSerial": 101, "targetKind": "COMBAT", "floor": 5, "character": "DEFECT", "prefix": []}
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.combat_actions, "load", return_value=fake_combat_by_floor), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.combat_actions, "load", return_value=fake_combat_by_floor), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00101-Combat.bin", 101, "COMBAT", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[
                      (101, None, False, _FakeFrame(5, 2, in_combat=1, combat_round=1), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[good_t1, good_t1, bad_t2]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", return_value=(p101, None)):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[good_t1, good_t1, bad_t2]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", return_value=(p101, None)):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -837,8 +884,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "prefix": [{"serial": 100, "chosen": 0}, {"serial": 101, "chosen": 0}],
             }
             out_json = root / "rest_bad.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Rest.bin", 100, "REST", False),
@@ -851,8 +898,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (101, None, False, f_cs, True, 0),
                      (102, None, False, f_map, True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_rest, spec_map_tampered]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p102, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_rest, spec_map_tampered]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p102, None)]):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_Backend())
             self.assertEqual(rc, 1)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
@@ -936,8 +983,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                     "targetSerial": 102, "targetKind": "MAP", "floor": 5, "character": "DEFECT",
                     "prefix": [{"serial": 100, "chosen": 0}, {"serial": 101, "chosen": 0}],
                 }
-                with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                     mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+                with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                     mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                      mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                      mock.patch.object(vpr.review, "frame_files", return_value=[
                          (sess_dir / "00100-Treasure.bin", 100, "TREASURE", False),
@@ -950,8 +997,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                          (101, None, False, f_pick, True, 0),
                          (102, None, False, f_map, True, 0),
                      ]), \
-                     mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101, spec_map_bad]), \
-                     mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None), (p102, None)]):
+                     mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101, spec_map_bad]), \
+                     mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None), (p102, None)]):
                     rc = vpr.run_cli(["--run", str(run_path)], backend=_Backend())
                 self.assertEqual(rc, 1)
 
@@ -1029,8 +1076,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "prefix": [{"serial": 100, "chosen": 0}, {"serial": 101, "chosen": 0}],
             }
             with mock.patch("shop_branches.removal_purchase", return_value=True), \
-                 mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+                 mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Shop.bin", 100, "SHOP", False),
@@ -1043,8 +1090,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (101, None, False, f_cs, True, 0),
                      (102, None, False, f_map, True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_shop, spec_map_bad]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p102, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_shop, spec_map_bad]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p102, None)]):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_Backend())
             self.assertEqual(rc, 1)
 
@@ -1081,8 +1128,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             # Advisor prefix intentionally skips auto frames 101 & 102!
             p103 = {"targetSerial": 103, "targetKind": "MAP", "floor": 5, "character": "DEFECT", "prefix": [{"serial": 100, "chosen": 0}]}
             out_json = root / "auto_ok.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Treasure.bin", 100, "TREASURE", False),
@@ -1097,8 +1144,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (102, None, True, _FakeFrame(5, 4, actions=[[11, 0]]), False, -1),
                      (103, None, False, _FakeFrame(5, 1, actions=[[11, 0]]), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_103_map]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p103, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_103_map]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p103, None)]):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             self.assertEqual(rc, 0)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
@@ -1146,17 +1193,17 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             }
             p101 = {"targetSerial": 101, "targetKind": "COMBAT", "floor": 5, "character": "DEFECT", "prefix": []}
             out_json = root / "burst_ok.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.combat_actions, "load", return_value=fake_combat_by_floor), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.combat_actions, "load", return_value=fake_combat_by_floor), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00101-Combat.bin", 101, "COMBAT", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[
                      (101, None, False, _FakeFrame(5, 2, in_combat=1, combat_round=1), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[good_per_action, good_t1, good_t2_burst]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", return_value=(p101, None)):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[good_per_action, good_t1, good_t2_burst]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", return_value=(p101, None)):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             self.assertEqual(rc, 0)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
@@ -1235,8 +1282,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "targetSerial": 102, "targetKind": "MAP", "floor": 5, "character": "DEFECT",
                 "prefix": [{"serial": 100, "chosen": 0}, {"serial": 101, "chosen": 0}],
             }
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Rest.bin", 100, "REST", False),
@@ -1249,8 +1296,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (101, None, False, _Frame(5, 8, actions=[[11, 0]]), True, 0),
                      (102, None, False, _Frame(5, 1, actions=[[11, 0]]), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101, spec_102_missing]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None), (p102, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101, spec_102_missing]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None), (p102, None)]):
                 rc = vpr.run_cli(["--run", str(run_path)], backend=_Backend())
             self.assertEqual(rc, 1)
 
@@ -1285,8 +1332,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             p100 = {"targetSerial": 100, "targetKind": "REWARD", "floor": 5, "character": "DEFECT", "prefix": []}
             p101 = {"targetSerial": 101, "targetKind": "REWARD", "floor": 5, "character": "DEFECT", "prefix": [{"serial": 100, "chosen": 0}]}
             out_json = root / "sc_ok.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Reward.bin", 100, "REWARD", False),
@@ -1297,8 +1344,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (100, None, False, _FakeFrame(5, 4, actions=[[11, 0]]), True, 0),
                      (101, None, False, _FakeFrame(5, 4, actions=[[11, 0]]), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             self.assertEqual(rc, 0)
             rep = json.loads(out_json.read_text(encoding="utf-8"))
@@ -1336,8 +1383,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             p100 = {"targetSerial": 100, "targetKind": "REWARD", "floor": 5, "character": "DEFECT", "prefix": []}
             p101 = {"targetSerial": 101, "targetKind": "REWARD", "floor": 5, "character": "DEFECT", "prefix": [{"serial": 100, "chosen": 0}]}
             out_json = root / "sc_bad_upg.json"
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Reward.bin", 100, "REWARD", False),
@@ -1348,8 +1395,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (100, None, False, _FakeFrame(5, 4, actions=[[11, 0]]), True, 0),
                      (101, None, False, _FakeFrame(5, 4, actions=[[11, 0]]), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_bad_upg]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_101_bad_upg]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p101, None)]):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             self.assertEqual(rc, 1)
 
@@ -1426,8 +1473,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "prefix": [{"serial": 100, "chosen": 0}, {"serial": 101, "chosen": 0}],
             }
             out_json = root / out_name
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[
                      (sess_dir / "00100-Rest.bin", 100, "REST", False),
@@ -1440,8 +1487,8 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                      (101, None, False, f_cs, True, 0),
                      (102, None, False, f_rest_2, True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_102]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p102, None)]):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_100, spec_102]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p102, None)]):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_Backend())
             return rc, json.loads(out_json.read_text(encoding="utf-8"))
 
@@ -1503,17 +1550,17 @@ class VerifyPracticeRunsTests(unittest.TestCase):
             }
             p91 = {"targetSerial": 91, "targetKind": "COMBAT", "floor": 5, "character": "DEFECT", "prefix": []}
             out_json = root / out_name
-            with mock.patch.object(vpr.combat_actions, "unsupported_run_reason", return_value=""), \
-                 mock.patch.object(vpr.combat_actions, "load", return_value=fake_combat_by_floor), \
-                 mock.patch.object(vpr.room_replay, "archive_for", return_value=ckpt_dir), \
+            with mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
+                 mock.patch.object(practice_verify.combat_actions, "load", return_value=fake_combat_by_floor), \
+                 mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
                  mock.patch.object(vpr.review, "frame_files", return_value=[(sess_dir / "00091-Combat.bin", 91, "COMBAT", False)]), \
                  mock.patch.object(vpr.review, "picked_actions", return_value={}), \
                  mock.patch.object(vpr.review, "recorded_decisions", return_value=[
                      (91, None, False, _FakeFrame(5, 2, in_combat=1, combat_round=1), True, 0),
                  ]), \
-                 mock.patch.object(vpr.practice_spec, "build_practice_spec", side_effect=[spec_91, spec_turn]), \
-                 mock.patch.object(vpr.practice_advisor, "extract_floor_prefix", return_value=(p91, None)):
+                 mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_91, spec_turn]), \
+                 mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", return_value=(p91, None)):
                 rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_FakeBackend())
             return rc, json.loads(out_json.read_text(encoding="utf-8"))
 

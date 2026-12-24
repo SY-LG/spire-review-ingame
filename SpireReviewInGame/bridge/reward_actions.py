@@ -5,6 +5,29 @@ from collections import defaultdict
 from pathlib import Path
 
 
+def reward_kind(name):
+    return "specialcard" if name == "special_card" else name
+
+
+def special_upgrade(item):
+    """None means unproven, distinct from a verified level zero."""
+    key, cards = item.get("id"), item.get("cards")
+    if (not isinstance(key, str) or not key.strip() or not isinstance(cards, list) or len(cards) != 1
+            or not isinstance(cards[0], dict) or cards[0].get("id") != key):
+        return None
+    value = cards[0].get("upgrade")
+    return value if type(value) is int and 0 <= value <= 2147483647 else None
+
+
+def special_title(item, names):
+    from review import model_title
+    if not item.get("id"):
+        return "未识别卡牌"
+    level = special_upgrade(item)
+    suffix = "（等级未核实）" if level is None else "+" * level if level <= 3 else f"+{level}"
+    return model_title(names, "card", item.get("id")) + suffix
+
+
 class DecisionFrame:
     """A normal parsed OBS frame plus the independently recorded save-state identity."""
     def __init__(self, frame, digest, raw_sha):
@@ -117,9 +140,13 @@ class RewardLedger:
         from review import model_title
         result = []
         for item in self.claims:
-            kind, key = item["type"], item.get("id")
+            kind, key = reward_kind(item["type"]), item.get("id")
             if kind == "gold":
                 label = f"领取 {item['amount']} 金币"
+            elif kind == "specialcard":
+                label = "领取卡牌「" + special_title(item, names) + "」"
+            elif kind in ("removecard", "upgradecard"):
+                label = "移除卡牌" if kind == "removecard" else "升级卡牌"
             elif kind in ("relic", "potion"):
                 word = "遗物" if kind == "relic" else "药水"
                 label = "领取" + word + ("「" + model_title(names, kind, key) + "」" if key else "（物品未识别）")
@@ -129,12 +156,6 @@ class RewardLedger:
                 prefix = "重掷后" if item.get("rerolled") else ""
                 label = prefix + ("选择「" + "、".join(cards) + "」" if cards else
                                   "跳过选牌" if item.get("skipped") else "完成卡牌奖励（未录到具体选项）")
-            elif kind == "special_card":
-                cards = [model_title(names, "card", c["id"]) + "+" * c.get("upgrade", 0)
-                         for c in item.get("cards", []) if c.get("id")]
-                if not cards and key:
-                    cards = [model_title(names, "card", key)]
-                label = "领取卡牌「" + "、".join(cards) + "」" if cards else "领取特殊卡牌（未录到具体选项）"
             else:
                 label = "领取奖励 · " + kind
             result.append({"floor": item["floor"], "label": label, "session": item.get("session", ""),
@@ -167,26 +188,21 @@ def _matches(frame, action, item, s, vocab):
     o = frame.table(table)[index]
     if o[s.OptionCol.KIND] != s.OptionKind.REWARD_ITEM:
         return False
-    raw_kind = vocab.name("enum:RewardType", int(o[s.OptionCol.KEY_ID])).lower()
-    kind = "special_card" if raw_kind in ("specialcard", "special_card") else raw_kind
-    if kind != item["type"]:
+    kind = reward_kind(vocab.name("enum:RewardType", int(o[s.OptionCol.KEY_ID])).lower())
+    if kind != reward_kind(item["type"]):
         return False
+    if kind == "specialcard":
+        level, pos = special_upgrade(item), item.get("pos", -1)
+        ref = int(o[s.OptionCol.REF_ROW])
+        if (level is None or type(pos) is not int or pos < -1 or (pos >= 0 and pos != o[s.OptionCol.POS])
+                or o[s.OptionCol.REF_TABLE] != s.Table.CARDS or not 0 <= ref < len(frame.table(s.Table.CARDS))):
+            return False
+        card = frame.table(s.Table.CARDS)[ref]
+        return (vocab.name("card", int(card[s.CardCol.CARD_ID])) == item["id"]
+                and level == card[s.CardCol.UPGRADE_LEVEL])
     if kind == "gold":
         return item.get("amount") == o[s.OptionCol.AMOUNT]
     if kind == "card":
-        return True
-    if kind == "special_card":
-        cards = item.get("cards") or []
-        ref = int(o[s.OptionCol.REF_ROW])
-        if o[s.OptionCol.REF_TABLE] != s.Table.CARDS or not 0 <= ref < len(frame.table(s.Table.CARDS)):
-            return False
-        card = frame.table(s.Table.CARDS)[ref]
-        card_name = vocab.name("card", int(card[s.CardCol.CARD_ID]))
-        card_upg = int(card[s.CardCol.UPGRADE_LEVEL])
-        if not item.get("id") or card_name != item["id"]:
-            return False
-        if cards and (len(cards) != 1 or cards[0].get("id") != card_name or int(cards[0].get("upgrade", 0)) != card_upg):
-            return False
         return True
     cols = {"potion": (s.Table.POTIONS, s.PotionCol.POTION_ID), "relic": (s.Table.RELICS, s.RelicCol.RELIC_ID)}
     if kind not in cols or not item.get("id"):

@@ -1,0 +1,71 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="尖塔复盘  ·  安装自检" Width="784" MinWidth="676" Height="822" MinHeight="500"
+        FontFamily="Microsoft YaHei UI" FontSize="14" Background="#F2F5F5" Foreground="#1D3032"
+        WindowStartupLocation="CenterScreen" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Height" Value="42"/>
+      <Setter Property="Padding" Value="16,0"/>
+      <Setter Property="Margin" Value="0,0,9,0"/>
+      <Setter Property="Background" Value="#E6F1EF"/>
+      <Setter Property="Foreground" Value="#115F57"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border Name="Skin" CornerRadius="7" Padding="{TemplateBinding Padding}" Background="{TemplateBinding Background}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Skin" Property="Opacity" Value=".83"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Skin" Property="Opacity" Value=".7"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Skin" Property="Opacity" Value=".48"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Skin" Property="BorderBrush" Value="#1C9184"/><Setter TargetName="Skin" Property="BorderThickness" Value="2"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <DockPanel Background="#F2F5F5">
+    <Border DockPanel.Dock="Top" Background="White" BorderBrush="#D5E4E1" BorderThickness="0,0,0,1" Padding="24,15">
+      <DockPanel>
+        <Path Fill="#10685E" VerticalAlignment="Center" Margin="0,0,12,0"
+              Data="F0 M14,0 L28,26 0,26 Z M14,7 L18,20 14,17 10,20 Z M6,25 L14,20 22,25 14,22 Z"/>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <TextBlock Text="遇到的问题" Foreground="#516669" VerticalAlignment="Center" Margin="0,0,10,0"/>
+          <ComboBox Name="Symptom" Width="160" Height="32" VerticalContentAlignment="Center" Padding="9,0"/>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal">
+          <TextBlock Text="尖塔复盘" FontSize="18" FontWeight="Bold" VerticalAlignment="Center"/>
+          <TextBlock Text="安装自检" Margin="14,0" FontSize="16" Foreground="#536C6C" VerticalAlignment="Center"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#D5E4E1" BorderThickness="0,1,0,0" Padding="24,14,24,18">
+      <StackPanel>
+        <TextBlock Name="Notice" FontSize="13" Foreground="#436364" Margin="0,0,0,11" TextWrapping="Wrap"
+                   Text="只在这台电脑上检查，不会上传文件，也不会改动存档。"/>
+        <DockPanel>
+          <Button Name="Again" DockPanel.Dock="Right" Margin="0" Content="停止检查"/>
+          <StackPanel Name="Share" Orientation="Horizontal" IsEnabled="False">
+            <Button Name="Copy" Background="#10685D" Foreground="White" FontWeight="SemiBold" Content="复制诊断图片"/>
+            <Button Name="Save" Content="保存图片"/>
+            <Button Name="Text" Content="复制文字"/>
+          </StackPanel>
+        </DockPanel>
+      </StackPanel>
+    </Border>
+    <Grid>
+    <Border Name="Busy" Margin="24" Background="White" Padding="28" VerticalAlignment="Center" CornerRadius="12">
+      <StackPanel>
+        <TextBlock Text="正在检查安装环境" FontSize="23" FontWeight="SemiBold"/>
+        <TextBlock Name="Step" Margin="0,12,0,16" Foreground="#456365" Text="正在准备…"/>
+        <ProgressBar Name="Progress" Height="8" Foreground="#168276" Background="#DDEBE9" BorderThickness="0"/>
+        <TextBlock Text="正在验证本地组件。首次加载模型或测试重放可能需要一点时间。" TextWrapping="Wrap" FontSize="13" Margin="0,18,0,0" Foreground="#52696C"/>
+      </StackPanel>
+    </Border>
+    <ScrollViewer Name="Results" Visibility="Collapsed" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" Padding="18,16" CanContentScroll="False"/>
+    </Grid>
+  </DockPanel>
+</Window>

@@ -12,6 +12,7 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.Achievements;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Platform.Steam;
 using MegaCrit.Sts2.Core.Rooms;
@@ -98,6 +99,8 @@ internal static class PracticeSandbox
     private static CancellationTokenSource? _sessionCts;
     private static bool _exitingToMenuOrTimeline;
     private static string? _pendingMenuExitReason;
+    private static Task? _exitTask;
+    private static (NMainMenu menu, Node.ProcessModeEnum mode)? _waitingMenu;
 
     private static PracticeSaveStore? _practiceStore;
     private static MigrationManager? _practiceMigration;
@@ -313,6 +316,9 @@ internal static class PracticeSandbox
                 PatchRequired(harmony,
                     AccessTools.Method(typeof(RunManager), nameof(RunManager.CleanUp), new[] { typeof(bool) }),
                     postfix: nameof(AfterCleanUpPostfix));
+                PatchRequired(harmony,
+                    AccessTools.Method(typeof(NMainMenu), nameof(NMainMenu.RefreshButtons), Type.EmptyTypes),
+                    prefix: nameof(RefreshMenuPrefix));
 
                 _harmony = harmony;
                 _installed = true;
@@ -359,7 +365,7 @@ internal static class PracticeSandbox
         }
         lock (Gate)
         {
-            if (_state is PracticeState.Preparing or PracticeState.Loading or PracticeState.FastForwarding or PracticeState.Exiting)
+            if (_exitTask != null || _state is PracticeState.Preparing or PracticeState.Loading or PracticeState.FastForwarding or PracticeState.Exiting)
             {
                 reason = "当前正在切换或退出练习分支，请稍候。";
                 return false;
@@ -557,47 +563,77 @@ internal static class PracticeSandbox
     {
         lock (Gate)
         {
-            if (_sessionId == sessionId)
+            if (_sessionId == sessionId && _state != PracticeState.Exiting)
                 _state = next;
         }
     }
 
-    public static async Task ExitAsync(string? reason = null, string? expectedSessionId = null)
+    public static Task ExitAsync(string? reason = null, string? expectedSessionId = null)
     {
-        PracticeSaveStore? storeToDelete;
-        bool wasIsolated;
-        string summary;
+        TaskCompletionSource completion;
         RunState? ownedState;
-
         lock (Gate)
         {
             if (!string.IsNullOrEmpty(expectedSessionId) && _sessionId != expectedSessionId)
-                return;
-            wasIsolated = _isIsolated;
-            if (!wasIsolated)
+                return Task.CompletedTask;
+            if (!_isIsolated)
             {
                 if (_state == PracticeState.Preparing)
                     _state = PracticeState.Idle;
-                return;
+                return Task.CompletedTask;
             }
+            if (_exitTask != null)
+                return _exitTask;
+            // Publish before cancellation or CleanUp. Both can re-enter ExitAsync.
+            completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _exitTask = completion.Task;
             _state = PracticeState.Exiting;
             _allowLiveAdvisor = false;
             _exitingToMenuOrTimeline = false;
-            _sessionCts?.Cancel();
             ownedState = _ownedRunState;
         }
+        _ = CompleteExitAsync(completion, ownedState, reason);
+        return completion.Task;
+    }
 
-        // Wait for any in-flight save task before releasing isolation and restoring ProgressState.
+    private static async Task CompleteExitAsync(TaskCompletionSource completion, RunState? ownedState, string? reason)
+    {
         try
         {
-            var pendingSave = SaveManager.Instance?.CurrentRunSaveTask;
-            if (pendingSave is { IsCompleted: false })
-                await pendingSave;
+            _sessionCts?.Cancel();
+            await ReleaseIsolationAsync(ownedState, reason);
         }
         catch (Exception ex)
         {
-            GD.PushWarning("[SpireReview] 等待练习存档任务结束时出错：" + ex.Message);
+            GD.PushError("[SpireReview] 结束练习失败：" + ex);
+            if (_isIsolated)
+            {
+                lock (Gate) { _state = PracticeState.Playing; }
+                Exited?.Invoke("error:退出练习失败，已保持隔离保护正式存档，请重启游戏。");
+            }
         }
+        finally
+        {
+            lock (Gate)
+                if (ReferenceEquals(_exitTask, completion.Task))
+                    _exitTask = null;
+            completion.TrySetResult();
+        }
+    }
+
+    private static async Task DrainSavesAsync()
+    {
+        // A subsequent save can replace CurrentRunSaveTask during the await.
+        while (SaveManager.Instance?.CurrentRunSaveTask is { IsCompleted: false } pending)
+        {
+            try { await pending; }
+            catch (Exception ex) { GD.PushWarning("[SpireReview] 练习存档写入失败：" + ex.Message); }
+        }
+    }
+
+    private static async Task ReleaseIsolationAsync(RunState? ownedState, string? reason)
+    {
+        await DrainSavesAsync();
 
         // Never release isolation while our owned practice RunState is still alive; and NEVER
         // call CleanUp on an unowned (official) RunState!
@@ -632,26 +668,15 @@ internal static class PracticeSandbox
             }
         }
 
-        ProgressState? progressSnapshot;
-        lock (Gate)
-        {
-            progressSnapshot = _savedOriginalProgress;
-        }
-        if (progressSnapshot is not null && SaveManager.Instance is { } sm)
-        {
-            try
-            {
-                sm.Progress = progressSnapshot;
-            }
-            catch (Exception ex)
-            {
-                GD.PushError("[SpireReview] 还原正式 ProgressState 失败，保持隔离保护正式存档：" + ex.Message);
-                lock (Gate) { _state = PracticeState.Playing; }
-                Exited?.Invoke("error:还原正式全局进度失败，已保持隔离保护正式存档，请重启游戏。");
-                return;
-            }
-        }
+        // CleanUp may itself have started a save.
+        await DrainSavesAsync();
+        if (RunManager.Instance?.DebugOnlyGetState() is not null || SaveManager.Instance is not { } sm ||
+            _savedOriginalProgress is not { } original)
+            throw new InvalidOperationException("无法确认正式进度或练习对局仍在运行。");
+        sm.Progress = original;
 
+        PracticeSaveStore? storeToDelete;
+        string summary;
         lock (Gate)
         {
             _savedOriginalProgress = null;
@@ -669,18 +694,28 @@ internal static class PracticeSandbox
 
         storeToDelete?.DeleteSessionDirectory();
         SetAdvisorSettingsModelButtonsLocked(false);
-        // Double-safety: if NMainMenu was already mounted while isolation finished releasing,
-        // refresh its Continue/Abandon buttons against the real official SaveManager.
-        Callable.From(() =>
+        // A mounted menu was held before it could cache any practice save.
+        if (_waitingMenu is { } waiting)
         {
-            if (NGame.Instance?.MainMenu is { } mm && GodotObject.IsInstanceValid(mm))
-                mm.RefreshButtons();
-        }).CallDeferred();
-        if (wasIsolated)
-        {
-            GD.Print($"[SpireReview] PracticeSandbox exited ({reason ?? "normal"}). Audit: {summary}");
-            Exited?.Invoke(reason ?? "");
+            _waitingMenu = null;
+            if (GodotObject.IsInstanceValid(waiting.menu))
+            {
+                waiting.menu.ProcessMode = waiting.mode;
+                if (waiting.menu.IsInsideTree())
+                    waiting.menu.RefreshButtons();
+            }
         }
+        GD.Print($"[SpireReview] PracticeSandbox exited ({reason ?? "normal"}). Audit: {summary}");
+        Exited?.Invoke(reason ?? "");
+    }
+
+    private static bool RefreshMenuPrefix(NMainMenu __instance)
+    {
+        if (!_isIsolated) return true;
+        if (_waitingMenu?.menu != __instance)
+            _waitingMenu = (__instance, __instance.ProcessMode);
+        __instance.ProcessMode = Node.ProcessModeEnum.Disabled;
+        return false;
     }
 
     private static void ExitSyncImmediate()
@@ -868,6 +903,7 @@ internal static class PracticeSandbox
                     if (_isIsolated)
                         _ownedRunState = __result;
                 }
+                PracticeBranch.RestoreLoadedRelics(__result);
                 PracticeRunLaunched?.Invoke(__result);
             }
         }
@@ -1127,7 +1163,7 @@ internal static class PracticeSandbox
     {
         lock (Gate)
         {
-            _pendingMenuExitReason = reason;
+            if (_isIsolated) _pendingMenuExitReason = reason;
         }
     }
 
@@ -1143,9 +1179,10 @@ internal static class PracticeSandbox
     private static void AfterCleanUpPostfix()
     {
         bool shouldExit;
-        string reason;
+        string reason, session;
         lock (Gate)
         {
+            session = _sessionId;
             shouldExit = _isIsolated && _exitingToMenuOrTimeline;
             reason = _pendingMenuExitReason ?? "returned_to_menu_or_timeline";
             if (shouldExit)
@@ -1155,6 +1192,6 @@ internal static class PracticeSandbox
             }
         }
         if (shouldExit)
-            _ = ExitAsync(reason);
+            _ = ExitAsync(reason, session);
     }
 }

@@ -100,7 +100,9 @@ class VerifyCombatRunsTests(unittest.TestCase):
                 mock.patch.object(vcr, "_resolve_mod_dir", return_value=fake_mod),
                 mock.patch.object(vcr.bridge, "_resolve_combat_engine", return_value=(Path("dotnet"), Path("host.dll"), Path("game"), Path("vocab"))),
                 mock.patch.object(vcr.bridge, "_load_game_names", return_value={}),
-                mock.patch.object(vcr.combat_actions, "load", return_value={}),
+                mock.patch.object(vcr.recording_source, "select", return_value=mock.Mock(engine="0.15.0")),
+                mock.patch.object(vcr.bridge, "_load_combat_recording",
+                                  return_value=({}, mock.Mock(attempts={}), None, {})),
             ):
                 rc = vcr.main(["--run", str(run_file), "--out", str(out_file)])
             self.assertEqual(rc, 2)

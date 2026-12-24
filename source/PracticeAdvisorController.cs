@@ -1,4 +1,6 @@
 using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -36,7 +38,49 @@ internal sealed class PracticeAdvisorRebuildResult
     public string ModelFile { get; set; } = "";
     public string ModelCharacter { get; set; } = "";
     public string TargetBodySha { get; set; } = "";
+    public string PrefixDigest { get; set; } = "";
     public double ElapsedMs { get; set; }
+}
+
+// The action on a non-peek request describes the previous practice frame.
+// Keep only this session in memory. Never resume from a truncated history.
+internal sealed class PracticeLiveHistory(PracticeLaunchSpec spec, bool zeroPrefix, int episode,
+    int initialStep, string prefixDigest)
+{
+    internal sealed record Completed(byte[] frame, int chosen);
+    private readonly List<Completed> _completed = new();
+    private byte[]? _current;
+    private int _bytes;
+    private long _serial = -1;
+
+    public PracticeLaunchSpec Spec => spec;
+    public bool ZeroPrefix => zeroPrefix;
+    public int Episode => episode;
+    public string Prefix => prefixDigest;
+    public int LastCompletedStep => initialStep + _completed.Count;
+    public object Payload => new { prefix = Prefix, history = _completed };
+    public string TargetSha => Convert.ToHexString(SHA256.HashData(_current!.AsSpan(64)));
+
+    public bool Record(long serial, byte[]? frame, int prevStep, int prevAction)
+    {
+        if (frame is not { Length: > 64 } || serial <= _serial || _completed.Count >= 256 ||
+            frame.Length > 16 * 1024 * 1024 - _bytes ||
+            BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(20)) != Episode ||
+            BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(24)) != LastCompletedStep + (_current == null ? 1 : 2))
+            return false;
+        if (_current != null)
+        {
+            if (prevStep != LastCompletedStep + 1 || prevAction < 0)
+                return false;
+            _completed.Add(new(_current, prevAction));
+        }
+        _current = (byte[])frame.Clone();
+        _bytes += frame.Length;
+        _serial = serial;
+        return true;
+    }
+
+    public bool CanRecover(long serial) => serial == _serial && _completed.Count > 0 && Prefix.Length == 64;
 }
 
 /// <summary>
@@ -100,6 +144,9 @@ internal static class PracticeAdvisorController
     private static Stopwatch? _submittedWatch;
     private static TaskCompletionSource<bool>? _t0ConfirmTcs;
     private static long _lastObservedLiveSerial = -1;
+    private static int _lastSubmittedPrevAction = -1;
+    private static long _lastNonPeekSerial = -1;
+    private static PracticeLiveHistory? _history;
     private static int _reattachGeneration;
     private static string _statusText = "Advisor 推理已关闭";
     private static int _slCounter;
@@ -215,12 +262,14 @@ internal static class PracticeAdvisorController
         CancellationToken token,
         bool zeroPrefix = false,
         int? expectedGeneration = null,
-        RunState? expectedRunState = null)
+        RunState? expectedRunState = null,
+        PracticeLiveHistory? recovery = null)
     {
         bool IsStale() =>
             token.IsCancellationRequested ||
             !PracticeSandbox.IsIsolated ||
             !PracticeSandbox.IsCurrentSession(sessionId) ||
+            PracticeSandbox.State == PracticeState.Exiting ||
             (expectedGeneration.HasValue && Volatile.Read(ref _reattachGeneration) != expectedGeneration.Value) ||
             (expectedRunState is not null && !ReferenceEquals(RunManager.Instance?.DebugOnlyGetState(), expectedRunState));
 
@@ -242,6 +291,7 @@ internal static class PracticeAdvisorController
             }
             _practiceGame = "";
             _state = AdvisorHandoffState.Reconstructing;
+            _history = null;
             _sessionId = sessionId;
             _activeCharacter = spec.Character ?? "";
         }
@@ -305,7 +355,7 @@ internal static class PracticeAdvisorController
             return;
         }
 
-        if (liveEpisode < 0)
+        if (liveEpisode < 0 || (recovery != null && liveEpisode != recovery.Episode))
         {
             FailClosed("Advisor 推理已关闭（liveEpisodeId 无效）", "");
             return;
@@ -341,7 +391,7 @@ internal static class PracticeAdvisorController
             res = await RunBridgeRebuildAsync(
                 host, port, practiceGame, liveEpisode,
                 spec, advisorSession, advisorSerial,
-                zeroPrefix, token);
+                zeroPrefix, token, recovery);
         }
         catch (OperationCanceledException)
         {
@@ -373,9 +423,18 @@ internal static class PracticeAdvisorController
             return;
         }
 
+        if (recovery != null && (res.PrefixDigest != recovery.Prefix || res.LastStepId != recovery.LastCompletedStep ||
+            res.PrefixCount != res.LastStepId || res.LastAction < 0 || res.LiveEpisode != recovery.Episode ||
+            res.PracticeGame != practiceGame))
+        {
+            FireAndForgetReset(host, port, practiceGame);
+            FailClosed("Advisor 已暂停（练习操作记录不完整）", "Incomplete live recovery");
+            return;
+        }
+
         // Rest menus, empty pickers and inputs between scans all need an
         // exact observation for the first live request.
-        var targetBodySha = spec.Combat?.ReplayBurst == true ? res.TargetBodySha
+        var targetBodySha = recovery != null ? recovery.TargetSha : spec.Combat?.ReplayBurst == true ? res.TargetBodySha
             : spec.Combat?.ChoiceBodySha ?? spec.ExpectedState?.RestBodySha ?? "";
         if ((spec.Combat is { ReplayBurst: true } or { BoundaryKind: "PendingChoice" } ||
              spec.ExpectedState?.RestOptions != null) && targetBodySha.Length != 64)
@@ -429,6 +488,11 @@ internal static class PracticeAdvisorController
                 _submittedSerial = -1;
                 _submittedWatch = null;
                 _lastObservedLiveSerial = -1;
+                _lastSubmittedPrevAction = res.LastAction;
+                _lastNonPeekSerial = -1;
+                // Allow one recovery per launch. Frozen analyzers lack the digest.
+                _history = recovery == null && res.PrefixDigest.Length == 64
+                    ? new(spec, zeroPrefix, liveEpisode, res.LastStepId, res.PrefixDigest) : null;
                 _t0ConfirmTcs?.TrySetResult(false);
                 t0Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _t0ConfirmTcs = t0Tcs;
@@ -505,6 +569,7 @@ internal static class PracticeAdvisorController
             }
             _practiceGame = "";
             _state = AdvisorHandoffState.Idle;
+            _history = null;
             _submittedSerial = -1;
             _submittedWatch = null;
             _lastObservedLiveSerial = -1;
@@ -596,6 +661,17 @@ internal static class PracticeAdvisorController
                 // overwrite AdvisorClient._pending or supersede _submittedSerial.
                 if (!isPeek)
                     return false;
+            }
+            else if (_state == AdvisorHandoffState.Live && !isPeek)
+            {
+                _lastSubmittedPrevAction = req.Header["prev_action"]?.GetValue<int>() ?? -1;
+            }
+            if (!isPeek)
+            {
+                _lastNonPeekSerial = req.Serial;
+                if (_history != null && !_history.Record(req.Serial, req.Frame,
+                    req.Header["prev_step_id"]?.GetValue<int>() ?? -1, _lastSubmittedPrevAction))
+                    _history = null;
             }
         }
         return true;
@@ -724,9 +800,11 @@ internal static class PracticeAdvisorController
         else if (st == AdvisorHandoffState.Live && shownSerial > 0)
         {
             long prevSeen;
+            int prevAct;
             lock (Gate)
             {
                 prevSeen = _lastObservedLiveSerial;
+                prevAct = _lastSubmittedPrevAction;
                 if (shownSerial > prevSeen)
                     _lastObservedLiveSerial = shownSerial;
             }
@@ -738,11 +816,43 @@ internal static class PracticeAdvisorController
                 {
                     FailClosed("Advisor 推理已关闭（推理服务报错）", (string?)reply["error"] ?? "live reply ok=false");
                 }
-                else if (trackersReset)
+                else if (trackersReset && prevAct >= 0 && shownSerial == _lastNonPeekSerial)
                 {
-                    GD.Print($"[SpireReview] PracticeAdvisor live trackers_reset observed at serial={shownSerial}; allowing server self-healing.");
+                    _ = RecoverLiveAsync(shownSerial);
                 }
             }
+        }
+    }
+
+    private static async Task RecoverLiveAsync(long serial)
+    {
+        PracticeLiveHistory? history;
+        string session;
+        lock (Gate)
+        {
+            history = _history;
+            _history = null;
+            session = _sessionId;
+        }
+        var run = RunManager.Instance?.DebugOnlyGetState();
+        if (history == null || !history.CanRecover(serial) || run == null || !PracticeSandbox.OwnsCurrentRunState(session))
+        {
+            FailClosed("Advisor 已暂停（无法核实完整练习历史，可继续手动游戏）", "Live history unavailable");
+            return;
+        }
+        ResetAndFreeze("unexpected_live_reset");
+        int generation = Volatile.Read(ref _reattachGeneration);
+        try
+        {
+            // Manual play remains available. If the OBS changed, the new first
+            // request will fail the exact body check before transmission.
+            await RebuildAndArmAsync(session, history.Spec, CancellationToken.None, history.ZeroPrefix,
+                generation, run, history);
+        }
+        catch (Exception ex)
+        {
+            if (generation == Volatile.Read(ref _reattachGeneration) && PracticeSandbox.OwnsCurrentRunState(session))
+                FailClosed("Advisor 已暂停（恢复练习提示失败，可继续手动游戏）", ex.Message);
         }
     }
 
@@ -857,6 +967,7 @@ internal static class PracticeAdvisorController
                 _practiceGame = "";
             }
             _state = AdvisorHandoffState.Disabled;
+            _history = null;
             _submittedSerial = -1;
             _submittedWatch = null;
             _lastObservedLiveSerial = -1;
@@ -892,6 +1003,7 @@ internal static class PracticeAdvisorController
         var port = _port;
         _practiceGame = "";
         _state = AdvisorHandoffState.Disabled;
+        _history = null;
         _submittedSerial = -1;
         _submittedWatch = null;
         _lastObservedLiveSerial = -1;
@@ -953,7 +1065,8 @@ internal static class PracticeAdvisorController
         string advisorSession,
         long advisorSerial,
         bool zeroPrefix,
-        CancellationToken token)
+        CancellationToken token,
+        PracticeLiveHistory? recovery)
     {
         var output = Path.Combine(Path.GetTempPath(), $"spire-review-adv-rebuild-{Guid.NewGuid():N}.json");
         var args = new System.Collections.Generic.List<string>
@@ -979,10 +1092,10 @@ internal static class PracticeAdvisorController
             args.Add(spec.Floor.ToString());
             args.Add("--advisor-serial");
             args.Add(advisorSerial.ToString());
+            args.Add("--run");
+            args.Add(spec.RunPath);
             if (spec.Combat is { ReplayBurst: true } burst)
             {
-                args.Add("--run");
-                args.Add(spec.RunPath);
                 args.Add("--target-seq");
                 args.Add(burst.TargetSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 args.Add("--attempt-id");
@@ -992,7 +1105,9 @@ internal static class PracticeAdvisorController
 
         try
         {
-            var exitCode = await RunBridgeProcessAsync(args, TimeSpan.FromSeconds(RebuildTimeoutSec + 5), token);
+            if (recovery != null) args.Add("--practice-history");
+            var exitCode = await RunBridgeProcessAsync(args, TimeSpan.FromSeconds(RebuildTimeoutSec + 5), token,
+                recovery?.Payload);
             if (!File.Exists(output))
                 return new PracticeAdvisorRebuildResult { Ok = false, Error = $"Bridge 未产出重建结果（exit={exitCode}）。" };
             var json = await File.ReadAllTextAsync(output, token);
@@ -1033,7 +1148,8 @@ internal static class PracticeAdvisorController
     private static async Task<int> RunBridgeProcessAsync(
         System.Collections.Generic.List<string> bridgeArgs,
         TimeSpan timeout,
-        CancellationToken token)
+        CancellationToken token,
+        object? input = null)
     {
         string python;
         string script;
@@ -1052,6 +1168,7 @@ internal static class PracticeAdvisorController
             FileName = python,
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = input != null,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             WorkingDirectory = Path.GetDirectoryName(script) ?? "",
@@ -1072,9 +1189,14 @@ internal static class PracticeAdvisorController
         timeoutCts.CancelAfter(timeout);
         try
         {
+            if (input != null)
+            {
+                await JsonSerializer.SerializeAsync(proc.StandardInput.BaseStream, input, cancellationToken: timeoutCts.Token);
+                proc.StandardInput.Close();
+            }
             await proc.WaitForExitAsync(timeoutCts.Token);
         }
-        catch (OperationCanceledException)
+        catch
         {
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
             throw;

@@ -1,4 +1,4 @@
-"""Combat death needs both a finished run and the end of its last attempt."""
+"""Terminal fights require both a finished run and the end of its last attempt."""
 import json
 from pathlib import Path
 import sys
@@ -143,6 +143,77 @@ class CombatDeathTests(unittest.TestCase):
         self.assertEqual(report["decisions"][1]["action_after_pwin"], .91)
         self.assertEqual(report["battles"][0]["actual_win"], .91)
         self.assertNotIn("死亡", report["points"][-1]["stage"])
+
+    def boss_win(self):
+        self.run.update(win=True, killed_by_encounter="NONE.NONE")
+        self.room.update(map_point_type="boss")
+        self.room["rooms"][0]["room_type"] = "boss"
+        self.room["player_stats"][0]["current_hp"] = 6
+        self.end.update(won=True, hp=6)
+
+    def test_final_boss_overrides_reward_without_changing_the_last_hand(self):
+        self.boss_win()
+        self.rows.extend(dict(self.rows[0], id=f"live:{i}", serial=i, step=i, combat=False, kind=kind,
+                              hp=6, won=1, chosen="", pwin=.91) for i, kind in [(3, "REWARD"), (4, "EVENT")])
+        for preview in (True, False):
+            report = self.report(preview=preview)
+            before, last = report["decisions"]
+            start, point = report["points"]
+            self.assertEqual((before["action_after_pwin"], last["pwin"], last["hp"]), (.013, .013, 3))
+            self.assertEqual((last["action_after_pwin"], last["action_after_hp"]), (1., 6))
+            self.assertEqual((start["pwin"], point["review_before"], point["pwin"], point["hp"]), (.62, .62, 1., 6))
+            self.assertEqual((point["battle"]["actual"], point["battle"]["actual_win"]), (6, 1.))
+            self.assertIn("通关", point["review_label"])
+        self.assertEqual(len(self.rows), 4)
+
+    def test_only_the_last_boss_in_history_is_terminal(self):
+        self.boss_win()
+        self.run["map_point_history"].append([self.room])
+        self.rows.append(dict(self.rows[0], id="live:3", serial=3, step=3, combat=False, kind="REWARD",
+                              hp=6, won=1, chosen="", pwin=.91))
+        self.records.extend(dict(r, attempt="second", act=1, floor=2, serial=r["serial"] + 3)
+                            for r in list(self.records))
+        self.rows.extend(dict(r, id=f"live:{r['serial'] + 3}", serial=r["serial"] + 3, act=2, floor=2, won=1)
+                         for r in self.rows[:2])
+        report = self.report()
+        self.assertEqual([b["actual_win"] for b in report["battles"]], [.91, 1.])
+        self.assertEqual(report["points"][-1]["floor"], 2)
+
+    def test_boss_victory_requires_consistent_history_and_final_attempt(self):
+        self.boss_win()
+        for key, value in (("was_abandoned", True), ("was_abandoned", None), ("win", None),
+                           ("players", [{}, {}]), ("killed_by_encounter", "ENCOUNTER.OTHER")):
+            with self.subTest(key=key), patch.dict(self.run, {key: value}):
+                self.assert_unknown(self.report())
+        for changes in (dict(map_point_type="elite"), dict(rooms=[dict(room_type="event")]),
+                        dict(player_stats=[dict(current_hp=7)]), dict(player_stats=[])):
+            with self.subTest(changes=changes), patch.dict(self.room, changes):
+                self.assert_unknown(self.report())
+        for changes in (dict(won=False), dict(won=1), dict(hp=0), dict(hp=True), dict(maxHp=5),
+                        dict(start=0), dict(act=1), dict(floor=2), dict(attempt="wrong")):
+            with self.subTest(changes=changes), patch.dict(self.end, changes):
+                self.assert_unknown(self.report())
+        self.records.pop()
+        self.assert_unknown(self.report())
+
+    def test_boss_outcome_does_not_supply_a_missing_last_action_estimate(self):
+        self.boss_win()
+        self.rows.pop()
+        report = self.report()
+        self.assertEqual(report["decisions"][-1]["observation"], "action_only")
+        self.assertNotIn("action_after_pwin", report["decisions"][-1])
+        self.assertEqual(report["points"][-1]["pwin"], 1.)
+        self.assertEqual(report["points"][-1]["review_before"], .62)
+
+    def test_winning_before_any_input_creates_no_model_decision(self):
+        self.boss_win()
+        self.records = [self.begin, self.end]
+        self.rows = []
+        report = self.report()
+        self.assertFalse(saved_reports.has_model_estimates(report))
+        self.assertFalse(report["decisions"])
+        self.assertEqual((report["points"][0]["pwin"], report["points"][0]["hp"]), (1., 6))
+        self.assertIn("通关", report["points"][0]["stage"])
 
     def test_ledger_only_no_fake_decisions_or_model(self):
         self.records = [self.begin, self.end]

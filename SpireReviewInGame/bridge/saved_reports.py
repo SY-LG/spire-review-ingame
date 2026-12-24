@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import recording_source
 import review
 
 
-FORMAT = 22
+FORMAT = recording_source.CURRENT_FORMAT
 
 
 def path_for(run):

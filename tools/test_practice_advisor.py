@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import base64
 import struct
 import sys
 import tempfile
@@ -539,6 +540,39 @@ class PracticeAdvisorTests(unittest.TestCase):
             )
         self.assertFalse(out["ok"])
         self.assertIn("词表哈希不一致", out["error"])
+
+    def test_recovery_replays_original_then_practice_actions_and_rejects_drift(self):
+        prefix = [dict(raw=_make_obs_frame(52, 47), chosen=2)]
+        history = [dict(frame=base64.b64encode(_make_obs_frame(9, step)).decode(), chosen=action)
+                   for step, action in [(2, 3), (3, 0)]]
+        digest = practice_advisor._prefix_digest(prefix, "a", 1)
+        hello = dict(ok=True, model_character="DEFECT", model_file="a", reset_flags=1,
+                     vocab_hash=0x11223344, catalog_hash=0x55667788)
+        def rebuild(rows, model="a", flags=1, reset=False):
+            calls = []
+            replies = [dict(hello, model_file=model, reset_flags=flags), {"ok": True},
+                       {"ok": True}, {"ok": True, "trackers_reset": reset}, {"ok": True}]
+            with (mock.patch.object(practice_advisor, "extract_floor_prefix",
+                                    return_value=(dict(prefix=list(prefix), character="DEFECT"), "")),
+                  mock.patch.object(practice_advisor.review, "RecordingBackend") as backend):
+                backend.return_value.decode.return_value.n_actions = 4
+                result = practice_advisor.rebuild_advisor_context(
+                    host="localhost", port=1234, practice_game="practice-new", live_episode=9, advisor_mod=Path("."),
+                    character="DEFECT", client_factory=lambda **kw: _FakeTcpClient(replies, calls),
+                    recovery=dict(prefix=digest, history=rows))
+            return result, calls
+        result, calls = rebuild(history)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["lastAction"], result["lastStepId"]), (0, 3))
+        self.assertEqual([h["prev_action"] for h, _ in calls[2:]], [-1, 2, 3])
+        self.assertEqual([struct.unpack_from("<II", b, 20) for _, b in calls[2:]], [(9, 1), (9, 2), (9, 3)])
+        for rows in ([], history[1:], [history[0], history[0]], [dict(history[0], chosen=True)],
+                     [dict(history[0], chosen=4)], [dict(history[0], frame="invalid")]):
+            res, calls = rebuild(rows)
+            self.assertFalse(res["ok"])
+            self.assertEqual(len(calls), 1)
+        for changes in (dict(model="b"), dict(flags=2), dict(reset=True)):
+            self.assertFalse(rebuild(history, **changes)[0]["ok"])
 
     def test_reset_practice_game_rejects_non_practice_slot(self):
         out = practice_advisor.reset_practice_game(host="127.0.0.1", port=47800, practice_game="official-1")

@@ -22,7 +22,8 @@ from spire import schema as s
 
 KINDS = {"BUNDLE": s.Kind.BUNDLE, "REST": s.Kind.REST, "SHOP": s.Kind.SHOP, "EVENT": s.Kind.EVENT,
          "CARDSELECT": s.Kind.CARD_SELECT, "CONFIRM": s.Kind.CONFIRM,
-         "MAP": s.Kind.MAP, "REWARD": s.Kind.REWARD, "CARDREWARD": s.Kind.CARD_REWARD}
+         "MAP": s.Kind.MAP, "REWARD": s.Kind.REWARD, "CARDREWARD": s.Kind.CARD_REWARD,
+         "CRYSTAL": s.Kind.CRYSTAL}
 
 
 def record(serial, kind, state, action="CHOOSE_OPTION", *, floor=16, episode=1,
@@ -79,6 +80,49 @@ def scan(records, *, inference=True, deferred=False, route_picks=None):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_leave_is_an_alternative_at_a_rest_site_or_shop_only(self):
+        from room_replay import RoomReplay
+
+        for kind, label in (("REST", "离开火堆"), ("SHOP", "离开商店"), ("EVENT", None)):
+            with self.subTest(kind=kind):
+                frame = record(1, kind, "open")[3]
+                actions = np.repeat(frame.table(s.Table.ACTIONS), 4, axis=0)
+                actions[:, s.ActionCol.VERB] = [s.Verb.DISCARD_POTION, s.Verb.PROCEED,
+                                                s.Verb.CHOOSE_OPTION, s.Verb.USE_POTION]
+                frame.table = lambda t: actions
+                frame.n_actions = len(actions)
+                self.assertEqual(review.room_choice_actions(frame, s), [1, 2] if label else [2])
+                if label:
+                    self.assertEqual(RoomReplay._label(Backend(), frame, 1, {}, None), label)
+
+    def test_rest_exit_alone_does_not_open_a_comparison(self):
+        records = [record(1, "REST", "finished", "PROCEED"), record(2, "MAP", "map", "TRAVEL")]
+        rows, jobs, errors = scan(records)
+        self.assertFalse(jobs)
+        self.assertFalse(errors)
+        self.assertFalse(any(p.get("review_kind") == "choice" for p in timeline(rows, [])[0]))
+
+    def test_partial_room_scores_cannot_stand_in_for_the_whole_menu(self):
+        before = record(1, "REST", "open")[3]
+        actions = np.repeat(before.table(s.Table.ACTIONS), 3, axis=0)
+        actions[2, s.ActionCol.VERB] = s.Verb.PROCEED
+        before.table = lambda t: actions
+        before.n_actions = len(actions)
+        for indices in ([0, 1], [0, 1, 1], [0, 1, 3], [2, 0, 1]):
+            with self.subTest(indices=indices):
+                source = dict(serial=1)
+                scores = [dict(action=i, win=.6) for i in indices]
+
+                def choices(*args):
+                    yield
+                    return scores
+
+                job = review.iter_choice_scores(Backend(), (before, 0, {}, source, None), None, "s", 2,
+                                                "DEFECT", replay=SimpleNamespace(choices=choices))
+                complete = sorted(indices) == [0, 1, 2]
+                self.assertEqual(review.finish_scores(job), scores if complete else [])
+                self.assertEqual(bool(source.get("replay_status")), not complete)
+
     def test_only_valid_weighted_decisions_can_receive_the_marker(self):
         actions = [dict(row=0, prob=1, banned=True), dict(row=3, prob=.8),
                    dict(row=2, prob=.3), dict(row=1, prob=.7)]
@@ -88,15 +132,68 @@ class PolicyTests(unittest.TestCase):
 
 
 class FirstEventTests(unittest.TestCase):
-    def test_reward_before_model_initialization_uses_recording_vocab(self):
+    def test_rewards_are_children_of_any_event_even_before_model_initialization(self):
         before = record(1, "EVENT", "first", "CHOOSE_OPTION")[3]
         after = record(2, "REWARD", "reward", "PROCEED")[3]
-        vocab = SimpleNamespace(name=lambda category, key: "THE_LEGENDS_WERE_TRUE")
-        self.assertTrue(review.branch_waits(before, 0, after, Backend(), vocab))
-        vocab.name = lambda category, key: "OTHER_EVENT"
-        self.assertFalse(review.branch_waits(before, 0, after, Backend(), vocab))
-        with self.assertRaisesRegex(ValueError, "词表"):
-            review.branch_waits(before, 0, after, Backend())
+        self.assertTrue(review.branch_waits(before, 0, after, Backend()))
+        before.kind = s.Kind.CARD_REWARD
+        self.assertFalse(review.branch_waits(before, 0, after, Backend()))
+
+    def test_reward_chain_closes_child_and_parent_at_different_boundaries(self):
+        for start in ('REWARD', 'CRYSTAL'):
+            rows = [record(2, 'EVENT', 'start'), record(5, start, 'first'),
+                    record(7, 'REWARD', 'coins'), record(8, 'CARDREWARD', 'pick', 'SKIP'),
+                    record(9, 'REWARD', 'rest', 'PROCEED'), record(10, 'EVENT', 'next'),
+                    record(12, 'MAP', 'exit', 'TRAVEL')]
+            self.assertEqual({sn: flow.end for sn, flow in flows(rows).items()}, {2: 10, 8: 9, 10: 12})
+            self.assertEqual(flows(rows[:5])[2].status, 'incomplete')
+            for end in (5, 9, 12, None):
+                journal = SimpleNamespace(settlements={('room', 2): end})
+                result = resolve_choices(rows, s, lambda *_: False, journal=journal, session='room')
+                self.assertEqual(result[2].status, 'incomplete')
+
+    def test_room_owns_bonus_rewards_but_a_card_pick_ends_at_the_list(self):
+        for kind in ("REST", "SHOP", "EVENT"):
+            with self.subTest(kind=kind):
+                rows = [record(1, kind, "start"), record(4, "REWARD", "full", "USE_POTION"),
+                        record(6, "REWARD", "free slot"), record(7, "CARDREWARD", "offer", "SKIP"),
+                        record(9, "REWARD", "remaining", "PROCEED"), record(10, kind, "done", "PROCEED")]
+                self.assertEqual({sn: f.end for sn, f in flows(rows).items()}, {1: 10, 7: 9})
+                self.assertEqual(flows(rows[:-1])[1].status, "incomplete")
+                rows[2][3].kind = s.Kind.NONE
+                self.assertEqual(flows(rows)[1].status, "incomplete")
+
+    def test_rest_bonus_is_not_a_result_in_preview_or_floor_workers(self):
+        records = [record(1, "REST", "start"), record(2, "REWARD", "full", "USE_POTION"),
+                   record(3, "REWARD", "take"), record(4, "REWARD", "skip", "PROCEED"),
+                   record(5, "REST", "return", "PROCEED")]
+        for inference, deferred in ((False, False), (True, False), (True, True)):
+            rows, scheduled, errors = scan(records, inference=inference, deferred=deferred)
+            self.assertFalse(errors)
+            self.assertEqual(rows[0]["choice_result"], "test-session:5")
+            self.assertEqual(scheduled, [(1, 5)] if inference else [])
+
+    def test_combat_picker_is_the_entry_to_battle_and_unknown_menu_stays_unresolved(self):
+        rows = [record(1, 'EVENT', 'start'), record(2, 'CARDSELECT', 'combat', 'SELECT_CARD')]
+        rows[1][3].gvals[s.G.IN_COMBAT] = 1
+        self.assertEqual(flows(rows)[1].end, 2)
+        rows[1][3].gvals[s.G.IN_COMBAT] = 0
+        rows[1][3].kind = s.Kind.NONE
+        self.assertEqual(flows(rows)[1].status, 'incomplete')
+
+    def test_potions_do_not_create_a_choice_but_single_card_targets_do(self):
+        rows = [record(1, 'EVENT', 'start'), record(2, 'CARDSELECT', 'upgrade', 'SELECT_CARD'),
+                record(3, 'EVENT', 'outcome', 'PROCEED')]
+        first = rows[0][3]
+        actions = np.repeat(first.table(s.Table.ACTIONS), 3, axis=0)
+        actions[1:, s.ActionCol.VERB] = [s.Verb.DISCARD_POTION, s.Verb.USE_POTION]
+        first.table = lambda _: actions
+        first.n_actions = len(actions)
+        self.assertTrue(review.forced_event(rows, 0, 3, s))
+        rows[1][3].gvals.update({s.G.SEL_MIN: 1, s.G.SEL_MAX: 1, s.G.KIND_SUB: s.CardSelectSub.DECK_UPGRADE})
+        self.assertFalse(review.forced_event(rows, 0, 3, s))
+        actions[1, s.ActionCol.VERB] = s.Verb.CHOOSE_OPTION
+        self.assertFalse(review.forced_event(rows, 0, 2, s))
 
 
 class RouteTests(unittest.TestCase):
@@ -245,6 +342,30 @@ class ShopMapTests(unittest.TestCase):
 
 
 class ChoiceFlowTests(unittest.TestCase):
+    def test_forced_dialogue_is_a_recorded_action_without_alternatives(self):
+        import journal_timeline
+        records = [record(5, 'EVENT', 'entry'), record(8, 'EVENT', 'next', 'PROCEED', automatic=True)]
+        key = 'example', 5
+        op = dict(id=4, stream="first", seq=7, kind='EVENT', before=dict(gold=9), after=dict(gold=9))
+        journal = SimpleNamespace(bindings={key: (op, 0)}, blocked={}, settlements={},
+                                  frames={key: dict(peek=True)}, order={key: 0, ('example', 8): 2},
+                                  actions=[op], missing={}, restored=set())
+        ledger = SimpleNamespace(journal=journal)
+
+        def analyze():
+            with patch('journal_bind.verify_state', return_value=True):
+                rows = [row for row, _ in review.scan_frames(Path('example'), [], Backend(), {}, 'DEFECT', [],
+                                                             prepared=records, ledger=ledger)]
+            return journal_timeline.timeline(journal, rows, {})
+
+        rows = analyze()
+        self.assertEqual(rows[0]['journal_id'], 'first/7')
+        self.assertEqual(rows[0]['choice_status'], 'completed')
+        points, _ = timeline(rows, [])
+        self.assertEqual([p.get('review_kind') for p in points if p.get('review_source')], ['action'])
+        journal.frames[key]['peek'] = False
+        self.assertTrue(analyze()[0]["forced_continuation"])
+
     def test_forced_event_does_not_report_a_missing_alternative(self):
         before = record(1, "EVENT", "entry")[3]
         after = record(2, "MAP", "exit")[3]
@@ -252,6 +373,35 @@ class ChoiceFlowTests(unittest.TestCase):
         work = review.iter_choice_scores(Backend(), (before, 0, {}, source, None), after, "a", 2, "DEFECT")
         self.assertEqual(review.finish_scores(work), [])
         self.assertNotIn("replay_status", source)
+
+    def test_replayed_dialogue_is_not_a_choice_but_the_next_branch_still_is(self):
+        import journal_timeline
+        records = [record(5, "EVENT", "first"), record(100, "EVENT", "second"),
+                   record(6, "EVENT", "result", "PROCEED", automatic=True)]
+        for entry in records[:2]:
+            frame = entry[3]
+            actions = np.repeat(frame.table(s.Table.ACTIONS), 2, axis=0)
+            actions[1, s.ActionCol.VERB] = s.Verb.DISCARD_POTION
+            frame.table = lambda t, a=actions, get=frame.table: a if t == s.Table.ACTIONS else get(t)
+            frame.n_actions = 2
+        first, second, end = (("example", sn) for sn in (5, 100, 6))
+        ops = [dict(id=n, stream="s", seq=n+1, kind="EVENT", after={}) for n in (1, 2)]
+        plan = SimpleNamespace(bindings={first: (ops[0], 0), second: (ops[1], 0)}, blocked={},
+                               settlements={first: 100, second: 6}, order={first: 0, second: 1.5, end: 3},
+                               frames={first: {}, second: {}, end: {}}, actions=ops, missing={}, restored={second})
+
+        def analyze():
+            with patch("journal_bind.verify_state", return_value=True):
+                rows = [r for r, _ in review.scan_frames(Path("example"), [], Backend(), {}, "DEFECT", [],
+                                                         prepared=records, ledger=SimpleNamespace(journal=plan))]
+            rows = journal_timeline.timeline(plan, rows, {})
+            self.assertTrue(rows[1]["journal_recovered"])
+            self.assertEqual([r.get("choice_status") for r in rows[:2]], ["completed", "completed"])
+            return [p["review_kind"] for p in timeline(rows, [])[0] if p.get("review_source")]
+
+        self.assertEqual(analyze(), ["action", "action"])
+        records[1][3].table(s.Table.ACTIONS)[1, s.ActionCol.VERB] = s.Verb.CHOOSE_OPTION
+        self.assertEqual(analyze(), ["action", "choice"])
 
     def test_cancel_then_rest_in_preview_sync_and_progressive_analysis(self):
         records = [record(1, 'REST', 'start'), record(2, 'CARDSELECT', 'menu', 'CANCEL'),

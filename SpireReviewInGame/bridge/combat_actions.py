@@ -147,13 +147,46 @@ def confirmed_death(run: dict, by_floor: dict[int, list[dict]]) -> dict | None:
             or type(stats[0].get("current_hp")) is not int or stats[0]["current_hp"] != 0):
         return None
 
+    return _final_combat(run, by_floor, won=False)
+
+
+def confirmed_victory(run: dict, by_floor: dict[int, list[dict]], *, journal=None) -> dict | None:
+    """A won fight is terminal only at the last boss of a completed solo run."""
+    if (run.get("win") is not True or run.get("was_abandoned") is not False
+            or len(run.get("players") or []) != 1 or run.get("killed_by_encounter") not in (None, "NONE.NONE")):
+        return None
+    acts = run.get("map_point_history") or []
+    if not acts or not acts[-1]:
+        return None
+    last = acts[-1][-1]
+    rooms, stats = last.get("rooms") or [], last.get("player_stats") or []
+    if (last.get("map_point_type") != "boss" or not rooms or rooms[-1].get("room_type") != "boss"
+            or not str(rooms[-1].get("model_id") or "").startswith("ENCOUNTER.") or len(stats) != 1
+            or type(stats[0].get("current_hp")) is not int or stats[0]["current_hp"] <= 0):
+        return None
+    attempt = _final_combat(run, by_floor, won=True)
+    if not attempt:
+        return None
+    # The history includes later healing. Only an audited journal can account for it.
+    if journal is None:
+        return attempt if attempt["end"]["hp"] == stats[0]["current_hp"] else None
+    if journal.confirm_victory(run, attempt, rooms[-1]["model_id"], stats[0]["current_hp"]):
+        return attempt
+    return None
+
+
+def _final_combat(run, by_floor, *, won):
+    acts = run["map_point_history"]
     floor = sum(map(len, acts))
     attempt = final_attempt(by_floor.get(floor, []))
-    if not attempt or attempt.get("won"):
+    if not attempt or attempt.get("won") is not won or not attempt.get("attempt"):
         return None
     end = attempt.get("end") or {}
     # A missing end also leaves attempt["won"] false. The recorder uses -1 for unknown HP.
-    if end.get("won") is not False or type(end.get("hp")) is not int or end["hp"] != 0:
+    if (end.get("won") is not won or type(end.get("hp")) is not int
+            or (end["hp"] <= 0 if won else end["hp"] != 0)):
+        return None
+    if won and "maxHp" in end and (type(end["maxHp"]) is not int or end["hp"] > end["maxHp"]):
         return None
     seed, start = run.get("seed"), run.get("start_time")
     if not seed or type(start) is not int or start <= 0:

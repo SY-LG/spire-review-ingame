@@ -24,6 +24,7 @@ if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
 import bridge
+import recording_source
 import combat_actions
 import combat_diff
 import combat_replay
@@ -250,7 +251,6 @@ def verify_runs(
 
     # Pre-load run metadata & group by character with per-run error isolation.
     by_char: dict[str, list[tuple[Path, dict, list[int]]]] = {}
-    actions_log = review.OUTPUT / "combat-actions.jsonl"
     for rp in run_paths:
         try:
             run = json.loads(rp.read_text(encoding="utf-8-sig"))
@@ -270,8 +270,15 @@ def verify_runs(
                 failures.append({"run": rp.name, "stage": "mode_guard", "error": unsupported})
             continue
 
-        by_floor = combat_actions.load(actions_log, run)
-        floors = sorted(by_floor.keys())
+        try:
+            if recording_source.select(rp).engine != recording_source.CURRENT:
+                raise ValueError("战斗检查仅支持 0.15 操作日志。")
+            recording = bridge._load_combat_recording(rp)
+        except (OSError, RuntimeError, ValueError) as exc:
+            failures.append({"run": rp.name, "stage": "recording", "error": str(exc)})
+            continue
+        _, plan, _, by_floor = recording
+        floors = sorted(set(plan.attempts) | set(by_floor))
         if floor_filter is not None:
             floors = [f for f in floors if f == floor_filter]
         if not floors:
@@ -315,13 +322,18 @@ def verify_runs(
                 r_rec = {"run": run_path.name, "seed": run.get("seed"), "char": char_name, "combats": []}
                 run_had_combat = False
 
+                try:
+                    recording = bridge._load_combat_recording(run_path)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    failures.append({"run": run_path.name, "stage": "recording", "error": str(exc)})
+                    continue
                 for floor in floors:
                     totals["combats"] += 1
                     run_had_combat = True
                     f_rec: dict = {"floor": floor}
                     t0 = time.perf_counter()
                     try:
-                        _, att, save_path = bridge._load_combat_context(run_path, floor)
+                        _, att, save_path = bridge._load_combat_context(run_path, floor, recording=recording)
                         ek = bridge._extract_event_choice_keys(run, floor)
                         dm = bridge._extract_disabled_melted(save_path, att)
                     except Exception as exc:
@@ -334,19 +346,8 @@ def verify_runs(
                         continue
 
                     try:
-                        base, base_ms = client.run_baseline(
-                            save_path,
-                            att["actions"],
-                            event_choice_keys=ek,
-                            disabled_melted=dm,
-                            capture_frames=True,
-                        )
-                        gate = combat_replay.verify_baseline(
-                            base,
-                            attempt=att,
-                            frames_root=frames_root,
-                            require_l3_match=require_l3,
-                        )
+                        base, base_ms, gate = bridge.verify_fight(
+                            client, att, save_path, ek, dm, require_l3=require_l3)
                     except Exception as exc:
                         err = f"{type(exc).__name__}: {exc}"
                         f_rec["baseline"] = {"ok": False, "error": err}

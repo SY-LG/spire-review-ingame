@@ -21,7 +21,10 @@ internal sealed partial class ReviewView
     private Label? _labStatus, _loadingRun;
     private Label _runTitle = null!;
     private bool Compact => _tree.Root.GetVisibleRect().Size.Y < 800;
-    private bool _showSide, _dirty, _lastBusy, _leftDown, _rightDown;
+    private bool _showSide, _dirty, _leftDown, _rightDown;
+    private (bool manual, bool decision, bool takeover) _lastJobs;
+    private (bool, bool, bool) VisibleJobs => (_combatPanel.ManualBusy,
+        _combatPanel.Running(_run,_floor,0), _combatPanel.Running(_run,_floor,_startChoice));
     private int _floor, _round = 1, _first = 1;
     private string? _run, _handId;
     private readonly Dictionary<(string path,int floor,int start),JsonElement> _resultsAB = new();
@@ -53,7 +56,6 @@ internal sealed partial class ReviewView
         MountOverview(tabs,side);
         _sideSwitch=Pick(tabs,"对局列表",ToggleRunList);
         _combatPanel.Finished += ReceiveCombat;
-        _lastBusy=false;
     }
     private void ReceiveCombat(string run,int floor,int start,JsonElement result,string error)
     {
@@ -84,21 +86,21 @@ internal sealed partial class ReviewView
         _lab.Visible=next;
         _headline.Visible=_mainStatus.Visible=!next;
         ShowLists(next);
-        _classicPlot.Visible=_classicList.Visible=!next;
-        _previousPoint.Shortcut=next ? null : ArrowShortcut(Key.Left);
-        _nextPoint.Shortcut=next ? null : ArrowShortcut(Key.Right);
+        _classicPlot.Visible=_classicList.Visible=tab==Tab.Curve;
+        _previousPoint.Shortcut=tab==Tab.Curve ? ArrowShortcut(Key.Left) : null;
+        _nextPoint.Shortcut=tab==Tab.Curve ? ArrowShortcut(Key.Right) : null;
     }
     private void TickLab()
     {
         bool left=Input.IsPhysicalKeyPressed(Key.Left),right=Input.IsPhysicalKeyPressed(Key.Right);
-        if(InLab && _overlay.Visible && _activeDialog==null && _tree.Root.GetViewport().GuiGetFocusOwner() is not OptionButton)
+        if(InLab && _overlay.Visible && _activeDialog==null && !RunMenuOpen && _tree.Root.GetViewport().GuiGetFocusOwner() is not OptionButton)
         {
             int dir=left && !_leftDown ? -1 : right && !_rightDown ? 1 : 0;
             if(dir!=0) StepLab(dir);
         }
         _leftDown=left; _rightDown=right;
         if(!InLab || !_overlay.Visible) return;
-        if((_lastBusy!=_combatPanel.ManualBusy || _dirty) && !AnyPopup(_lab) && !AnyPopup(_stack) && !Input.IsMouseButtonPressed(MouseButton.Left)) RenderLab();
+        if((_lastJobs!=VisibleJobs || _dirty) && !AnyPopup(_lab) && !AnyPopup(_stack) && !Input.IsMouseButtonPressed(MouseButton.Left)) RenderLab();
         if(_report==null && _loadingRun!=null)_loadingRun.Text=_mainStatus.Text;
         if(_combatPanel.ManualBusy && _labStatus!=null) _labStatus.Text=_combatPanel.Progress;
     }
@@ -111,7 +113,7 @@ internal sealed partial class ReviewView
     private void ResetBattle(int floor)
     {
         CloseInventory();
-        _floor=floor; _reveal=true; _round=1; _handId=null; _first=_startChoice=1; _dirty=true;
+        _floor=floor; _reveal=true; _round=1; _handId=null; _first=_startChoice=1; _dirty=_queueDirty=true;
     }
     private void ChooseRound(int t)
     {
@@ -125,6 +127,15 @@ internal sealed partial class ReviewView
     }
     private void StepLab(int dir)
     {
+        if (ViewingModel)
+        {
+            if (AdjacentModelStep(dir) is { } next)
+            {
+                _round = next.Round;
+                OpenPile(_pile ?? Pile.Draw, next.Index, _pileLens);
+            }
+            return;
+        }
         var idx=HandStep(dir);
         if(idx>=0 && idx<_hands.Length) ChooseHand(_hands[idx]);
     }
@@ -132,12 +143,12 @@ internal sealed partial class ReviewView
     {
         if(_combatPanel.ManualBusy || string.IsNullOrEmpty(_run)) return;
         _errorsAB.Remove((_run,_floor,start));
-        _combatPanel.Request(_run,_floor,start);
+        _combatPanel.Request(_run,_floor,start,legacy: _report?.Legacy == true);
         _dirty=true;
     }
     private void RenderLab()
     {
-        _dirty=false; _lastBusy=_combatPanel.ManualBusy; _labStatus=null; _loadingRun=null;
+        _dirty=false; _lastJobs=VisibleJobs; _labStatus=null; _loadingRun=null;
         _hands=Array.Empty<Position>(); _rounds=Array.Empty<int>();
         _runTitle.Text=_report==null?_mainStatus.Text:$"{_report.Title}  ·  {_report.Result}     {_report.Date}";
         if(DetailWidth<808 && _report is {} currentRun)
@@ -171,7 +182,8 @@ internal sealed partial class ReviewView
         if(Current==null || Math.Max(1,Current.Round)!=_round)
             _handId=_hands.FirstOrDefault(h=>Math.Max(1,h.Round)==_round)?.Id;
         // A turn simulated beyond the last real hand is never a practice start.
-        if (Current is { } hand)
+        var model = ReadModelStep();
+        if (model == null && Current is { } hand && !MissingLegacyCombat(_floor))
             _practiceBar.ShowForPoint(_run, hand, isCombat: true, isCombatStepTab: true);
         Overview(floors,at);
         BattleHeader(floors,at);
@@ -180,7 +192,7 @@ internal sealed partial class ReviewView
             _labStatus=TextCell(job,_combatPanel.Progress,16,Mark);
             Pick(job,"停止",_combatPanel.Stop);
         }
-        RenderBattleComparison(real,diff,replay,y);
+        RenderBattleComparison(real,diff,replay,y,model);
     }
     private VBoxContainer HandArea(Node content,int y)
     {
@@ -265,8 +277,9 @@ internal sealed partial class ReviewView
             }
         };
     }
-    private void Tags(Node p,string key,IReadOnlyList<string>? labels,Color color,string chosen="")
+    private void Tags(Node p,string key,IReadOnlyList<string>? labels,Color color,Position? hand=null)
     {
+        string chosen=hand==null?"":ActionOf(hand).Split(" → ")[0];
         var line=Row(p,7);
         TextCell(line,key,15,Muted,40);
         if(labels==null || labels.Count==0){ TextCell(line,labels==null?"未记录":"无",15,Muted);return; }
@@ -276,10 +289,10 @@ internal sealed partial class ReviewView
         foreach(string s in labels){
             var picked=chosen==s;
             string hint=s;
-            if(key=="手牌" && Current is {} current){
-                var lines=current.Top.Where(o=>Clean(o.Label).Split(" → ")[0]==s)
-                    .Select(o=>Clean(o.Label)+"  ·  权重 "+Pc(o.Prob));
-                hint=string.Join("\n",new[]{s+(picked?"  ·  实选牌名":"")}.Concat(lines));
+            if(hand!=null && (ViewingModel || _report?.CacheFormat!=23)){
+                var lines=hand.Top.Where(o=>Clean(o.Label).Split(" → ")[0]==s)
+                    .Select(RecommendationHint);
+                hint=string.Join("\n",new[]{s+(picked?(ViewingModel?"  ·  AI 已选":"  ·  实选牌名"):"")}.Concat(lines));
             }
             var tag=new PanelContainer{TooltipText=hint,MouseFilter=Control.MouseFilterEnum.Pass};
             tag.AddThemeStyleboxOverride("panel",Box(picked?AmberShade:Slate,picked?Gold:Rule,picked?1:0,4));
@@ -294,7 +307,7 @@ internal sealed partial class ReviewView
         var plot=new Control{CustomMinimumSize=new Vector2(200,height),MouseDefaultCursorShape=Control.CursorShape.PointingHand,MouseFilter=Control.MouseFilterEnum.Stop};
         _lab.AddChild(plot);
         var series=_hands;
-        var selected=Array.FindIndex(series,h=>h.Id==_handId);
+        var selected=ViewingModel ? -1 : Array.FindIndex(series,h=>h.Id==_handId);
         int first=Array.FindIndex(series,h=>h.Round==_round);
         int last=Array.FindLastIndex(series,h=>h.Round==_round);
         float X(int k)=>54+(plot.Size.X-68)*(series.Length==1 ? .5f : (float)k/(series.Length-1));
@@ -338,7 +351,7 @@ internal sealed partial class ReviewView
         plot.GuiInput+=e=>{
             if(e is InputEventMouseMotion motion){
                 hover=Index(motion.Position.X);var h=series[hover];
-                plot.TooltipText=$"第 {h.Round} 回合 · {ActionOf(h)}  {Pc(h.Pwin)}"+(diffs.Contains(h.Round)?"\n此回合末状态有分歧":"");plot.QueueRedraw();
+                plot.TooltipText=$"实战 · 第 {h.Round} 回合 · {ActionOf(h)}  {Pc(h.Pwin)}"+(diffs.Contains(h.Round)?"\n此回合末状态有分歧":"");plot.QueueRedraw();
             }
             if(e is InputEventMouseButton {Pressed:true, ButtonIndex:MouseButton.Left} click){
                 ChooseHand(series[Index(click.Position.X)]);plot.AcceptEvent();
@@ -353,21 +366,23 @@ internal sealed partial class ReviewView
         return direction<0 ? Array.FindLastIndex(_hands,h=>h.Round<_round)
             : Array.FindIndex(_hands,h=>h.Round>_round);
     }
-    private void HandNav(HBoxContainer nav,string comparison)
+    private void HandNav(HBoxContainer nav,string comparison,ModelStep? model)
     {
         int k=Array.FindIndex(_hands,h=>h.Id==_handId);
-        Pick(nav,"←",()=>StepLab(-1),disabled:HandStep(-1)<0,tip:"上一手 · 键盘 ←");
+        Pick(nav,"←",()=>StepLab(-1),disabled:model==null?HandStep(-1)<0:AdjacentModelStep(-1)==null,tip:"上一手 · 键盘 ←");
         int next=HandStep(1);
-        Pick(nav,"→",()=>StepLab(1),disabled:next<0||next>=_hands.Length,tip:"下一手 · 键盘 →");
+        Pick(nav,"→",()=>StepLab(1),disabled:model==null?next<0||next>=_hands.Length:AdjacentModelStep(1)==null,tip:"下一手 · 键盘 →");
         var roundIds=_rounds;
         var marks=Many(Result(0),"turns").Where(IsDivergent).Select(t=>Num(t,"turn")).ToHashSet();
         Menu(nav,roundIds.Select(t=>$"第 {t} 回合"+(marks.Contains(t)?" •":"")).ToList(),
             Array.IndexOf(roundIds,_round),i=>ChooseRound(roundIds[i]),134);
-        var count=k<0?"无逐手记录":$"第 {k+1} / {_hands.Length} 手";
-        string chance=k<0?"":"   ·   预计通关率 "+Pc(Current?.Pwin);
+        var count=model!=null ? $"{model.Source} · 本回合第 {_aiStep+1} / {model.Count} 手"
+            : k<0?"无逐手记录":$"第 {k+1} / {_hands.Length} 手";
+        var point=model?.Hand ?? Current;
+        string chance=point==null?"":"   ·   预计通关率 "+Pc(point.Pwin);
         string shown=count+((!Tight && (_expanded || DetailWidth>=1040))?chance:"");
         if(comparison.Length>0)shown+="    "+comparison;
-        TextCell(nav,shown,DetailWidth<1100?14:16,ResultBlue,wrap:true).TooltipText=
+        TextCell(nav,shown,DetailWidth<1100?14:16,model==null?ResultBlue:AiPurple,wrap:true).TooltipText=
             count+chance+(marks.Count>0?"    • 标记分歧回合":"");
     }
     private bool IncludesNextTurnDraw(Position hand)
@@ -378,19 +393,29 @@ internal sealed partial class ReviewView
         var next=_hands[i+1];
         return next.Round==hand.Round+1 && next.Session==hand.Session && next.CombatAttempt==hand.CombatAttempt;
     }
-    private void Hands(VBoxContainer body)
+    private void Hands(VBoxContainer body, ModelStep? model)
     {
-        if(Current is not { } h){ TextCell(body,"本回合没有实战逐手记录。",17,Muted,wrap:true);return; }
+        if((model?.Hand ?? Current) is not { } h){ TextCell(body,"本回合没有实战逐手记录。",17,Muted,wrap:true);return; }
         BoxContainer split=Tight?Vertical(body,10):Row(body,10);
         split.SizeFlagsVertical=Grow;
-        var left=Sheet(split,"操作前的局面",Mark,1.09f,
-            h.Observation=="action_only" ? null : bar=>InventoryBar(bar,h.Context?.Inventory));
-        var right=Sheet(split,"实选与 AI 推荐",Mark);
+        var titleColor=model==null ? Mark : Ink;
+        var actionColor=model==null ? Mark : AiPurple;
+        bool stackBar=model!=null && !Tight && DetailWidth<1050;
+        var left=Sheet(split,model==null?"操作前的局面":model.Source+" · 操作前",titleColor,1.09f,
+            h.Observation=="action_only" || stackBar ? null : bar=>InventoryBar(bar,h.Context?.Inventory));
+        if(stackBar) InventoryBar(left,h.Context?.Inventory);
+        var right=Sheet(split,model==null?"实选与 AI 推荐":model.Source+"与备选",titleColor);
+        if(model is {HasContext:false}){
+            TextCell(left,"旧版录制仅提供该手的遗物和牌堆，未保存 AI 操作前的局面。",16,Muted,wrap:true);
+            TextCell(right,ActionOf(h),19,actionColor,wrap:true);
+            TextCell(right,"旧版录制未保存该手的备选操作。",16,Muted,wrap:true);
+            return;
+        }
         if(h.Observation=="action_only"){
             TextCell(left,"仅有战斗操作记录，暂无可核实的操作前局面。",16,Muted,wrap:true);
             TextCell(right,ActionOf(h),19,Mark,wrap:true);
-            TextCell(right,"暂无估值",17,Muted);
-            TextCell(right,h.ReplayStatus,15,Muted,wrap:true);
+            var reason=h.ReplayStatus is "" or "正在核对实战操作" ? "本手没有推荐记录" : h.ReplayStatus;
+            TextCell(right,RecommendationProgress() ?? reason,15,Muted,wrap:true);
             return;
         }
         var head=Row(left,6);
@@ -422,13 +447,23 @@ internal sealed partial class ReviewView
             amount.TooltipText=stars.HasValue?$"操作前星辉  {stars}":"星辉未记录";
         }
         Tags(left,"状态",h.Context?.Buffs,ResultBlue);
-        Tags(left,"手牌",h.Context?.Hand,Ink,ActionOf(h).Split(" → ")[0]);
+        Tags(left,"手牌",h.Context?.Hand,Ink,h);
         Tags(left,"药水",h.Context?.Potions,Green);
         BattleRelics(left, h);
+        TextCell(right,ActionOf(h),19,actionColor,wrap:true);
+        if(model==null || (h.Pwin.HasValue && h.ActionAfterPwin.HasValue))
+            WinChange(right,h,model?.NextTurn ?? IncludesNextTurnDraw(h));
+        else if(model.Finish is {} finish)
+            TextCell(right,finish,15,AiPurple,wrap:true);
+        if(h.QueuedExecution || h.Observation is "temporary_pick" or "deselect") return;
+        Recommendations(right,h,model!=null);
+    }
+
+    private void WinChange(VBoxContainer right,Position h,bool nextTurn)
+    {
         var delta=h.ActionAfterPwin-h.Pwin;
-        TextCell(right,ActionOf(h),19,Mark,wrap:true);
         var changeHeader=Row(right,4);
-        TextCell(changeHeader,IncludesNextTurnDraw(h)?"胜率变化（含下回合抽牌）":"胜率变化",14,Muted,wrap:true);
+        TextCell(changeHeader,nextTurn?"胜率变化（含下回合抽牌）":"胜率变化",14,Muted,wrap:true);
         if(h.Reconstructed) TextCell(changeHeader,"按实战操作重放后补算",14,Muted,right:true,wrap:true);
         if(Compact && (Tight || DetailWidth>=855)){
             var move=Row(right,5);
@@ -438,28 +473,56 @@ internal sealed partial class ReviewView
             TextCell(right,$"{Pc(h.Pwin)}  →  {Pc(h.ActionAfterPwin)}",20,ResultBlue);
             if(delta is {} d) TextCell(right,Delta(d),15,d==0?Muted:d>0?Green:Red);
         }
-        if(h.QueuedExecution || h.Observation is "temporary_pick" or "deselect") return;
+    }
+
+    private static string RecommendationLabel(Choice option)
+    {
+        var label=Clean(option.Label);
+        if(option.CopyProbs is not {Count:>1} weights) return label;
+        int arrow=label.IndexOf(" → ",StringComparison.Ordinal);
+        return label.Insert(arrow<0 ? label.Length : arrow,$" ×{weights.Count}");
+    }
+
+    private static string RecommendationHint(Choice option)
+    {
+        var label=RecommendationLabel(option);
+        return option.CopyProbs is {Count:>1} weights
+            ? $"{label}  ·  按单张最高权重排序\n各张权重  {string.Join("、",weights.Select(Pc))}"
+            : label+"  ·  权重 "+Pc(option.Prob);
+    }
+
+    private void Recommendations(VBoxContainer right,Position h,bool model)
+    {
         RuleAB(right);
-        var title=Row(right,5);TextCell(title,"操作与目标",14,Muted);TextCell(title,"推荐权重",14,Muted,83,true);
+        bool summed=!model && _report?.CacheFormat==23;
+        if(summed || h.Top.Count==0){
+            var status=model ? null : RecommendationProgress();
+            if(status==null && summed && SelectedRun is {ReplayAvailable:false} run && run.Path==_reviewedRun)
+                status="缺少录制数据，无法计算";
+            TextCell(right,status ?? "本手没有推荐记录",15,Muted,wrap:true);
+            return;
+        }
+        var title=Row(right,5);TextCell(title,"操作与目标",14,Muted);
+        TextCell(title,_report?.Legacy==true?"旧版权重":"推荐权重",14,Muted,83,true);
         var sorted=h.Top.OrderByDescending(o=>o.Prob).ToList();
         for(int i=0;i<sorted.Count;i++){
             var op=sorted[i];var row=Row(right,4);
-            bool first=i==0 && op.Prob.HasValue;
+            bool first=model ? op.Ai : i==0 && op.Prob.HasValue;
             var textColor=op.Played?Mark:Ink;
             var barColor=first?AiPurple:op.Played?Gold:Muted;
-            TextCell(row,Clean(op.Label),16,textColor,wrap:true);
+            var hint=RecommendationHint(op);
+            TextCell(row,RecommendationLabel(op),16,textColor,wrap:true).TooltipText=hint;
             if(op.Played)TextCell(row,"实选",14,Mark,34,true);
-            if(first)TextCell(row,AiFirstChoice,14,AiPurple,60,true);
-            TextCell(row,Pc(op.Prob),16,first?AiPurple:textColor,67,true);
+            if(first)TextCell(row,model?"AI 已选":AiFirstChoice,14,AiPurple,60,true);
+            TextCell(row,Pc(op.Prob),16,first?AiPurple:textColor,67,true).TooltipText=hint;
             if(op.Prob is {} q){
-                var bar=new Control{CustomMinimumSize=new Vector2(0,4),TooltipText="AI 推荐权重，不代表通关率"};
+                var bar=new Control{CustomMinimumSize=new Vector2(0,4),TooltipText=hint+"\n推荐权重不代表通关率"};
                 right.AddChild(bar);bar.Draw+=()=>{
                     bar.DrawRect(new Rect2(Vector2.Zero,bar.Size),Rule);
                     bar.DrawRect(new Rect2(0,0,(float)Math.Clamp(q,0,1)*bar.Size.X,bar.Size.Y),barColor);
                 };
             }
         }
-        if(sorted.Count==0)TextCell(right,"本节点没有推荐记录",15,Muted);
     }
 
     private static string Outcome(JsonElement v,string who)

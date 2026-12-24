@@ -78,14 +78,15 @@ class DesktopWorkerTests(unittest.TestCase):
     def test_fields_and_shutdown_ack(self):
         slots = [{"pos": 0, "id": "ITEM"}]
         counters = [dict(pos=3, id="ITEM2", counter=1, was="Normal", status="Active", digest="a" * 64)]
+        page = dict(eventId="EVENT", pageKey="intro", key="number", value=42, digest="a" * 64, bodySha="B" * 64)
         path = Path("test.save")
-        self.assertEqual(self.worker.request(path, [1], 3, 1, 2**64 - 1, slots, counters), b"\x00\xff")
-        self.native.request.assert_called_once_with(path, [1], 3, 1, 2**64 - 1, slots, counters)
+        self.assertEqual(self.worker.request(path, [1], 3, 1, 2**64 - 1, slots, counters, page), b"\x00\xff")
+        self.native.request.assert_called_once_with(path, [1], 3, 1, 2**64 - 1, slots, counters, page)
         self.assertEqual(self.worker.evidence, {"digest": "original"})
         self.assertFalse(list(self.job.iterdir()))
         self.native.request.return_value = room_replay.DEATH
         self.assertIs(self.worker.request(path, [1], 3, 0), room_replay.DEATH)
-        self.native.request.assert_called_with(path, [1], 3, 0, 0, [], [])
+        self.native.request.assert_called_with(path, [1], 3, 0, 0, [], [], None)
         self.native.evidence = None
         self.native.request.return_value = None
         self.assertIsNone(self.worker.request(path, [], 0))

@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import struct
 from pathlib import Path
 from queue import Queue
 import sys
@@ -53,6 +54,23 @@ def frame(status=1, counter=3, *, item=7, pos=0, flags=0, zone=s.ItemZone.OWNED,
 
 
 class RoomTests(unittest.TestCase):
+    def test_disabled_without_counter_requires_identical_certified_entry(self):
+        for item in (7, 29):
+            host, recorded = frame(1, -1, item=item), frame(3, -1, item=item)
+            self.assertEqual(room_replay.counter_activation_states(host, recorded, s, VOCAB),
+                             (dict(pos=0, id=f"ITEM_{item}", counter=-1, was="Normal",
+                                   status="Disabled", digest=DIGEST),))
+            self.assertFalse(room_replay.counter_activation_states(recorded, host, s, VOCAB))
+            self.assertFalse(room_replay.exact_public_match(host, recorded, s))
+        for args in (dict(counter=-2), dict(counter=0), dict(counter=3), dict(duplicate=True),
+                     dict(combat=True), dict(zone=s.ItemZone.OFFER), dict(flags=s.RelicFlag.USED_UP),
+                     dict(flags=s.RelicFlag.MELTED), dict(digest=None)):
+            values = dict({"counter": -1}, **args)
+            self.assertFalse(room_replay.counter_activation_states(frame(1, **values), frame(3, **values), s, VOCAB))
+        for recorded in (frame(3, -1, gold=49), frame(3, -1, digest="B" * 64), frame(3, -1, item=23),
+                         frame(3, -1, pos=1), frame(3, 0), frame(2, -1)):
+            self.assertFalse(room_replay.counter_activation_states(frame(1, -1), recorded, s, VOCAB))
+
     def test_both_activation_directions_with_unrelated_ids_and_counts(self):
         for item, counter, was, status in [(7, 3, 2, 1), (29, 0, 1, 2)]:
             host = frame(was, counter, item=item)
@@ -95,7 +113,95 @@ class RoomTests(unittest.TestCase):
         self.assertEqual(sent, [list(states), []])
 
 
+def combat_counters(*items, owner=0, status="Normal", flags=0, combat=True, gold=50, variable=None):
+    """Encode owned relics with real ids and printed variables from the installed catalog."""
+    catalog = combat_replay._counter_catalog()
+    vocab = catalog.vocab
+    base = frame(combat=combat, gold=gold)
+    tables = {t: base.table(t) for t in s.Table}
+    rows = tables[s.Table.RELICS] = np.zeros((len(items), s.N_COLS[s.Table.RELICS]), dtype="<i4")
+    variables = []
+    for i, (name, value) in enumerate(items):
+        token = vocab.id("relic", name)
+        start = len(variables)
+        for key, var in catalog.entry("relic", token)["vars"].items():
+            amount = var["base"] if variable is None else variable
+            variables.append([s.Table.RELICS, i + owner, -1, vocab.id("var_name", key), amount, amount, amount, 0])
+        rows[i] = [0, s.ItemZone.OWNED, i, token, value, vocab.id("enum:RelicStatus", status), flags,
+                   start if len(variables) > start else -1, len(variables) - start]
+    tables[s.Table.VARS] = np.asarray(variables, dtype="<i4").reshape(-1, s.N_COLS[s.Table.VARS])
+    data = bytearray(branch_frames.pack(base, tables))
+    struct.pack_into("<i", data, s.H.VOCAB_HASH * 4, vocab.hash)
+    struct.pack_into("<i", data, s.H.CATALOG_HASH * 4, catalog.hash)
+    return bytes(data)
+
+
 class CombatTests(unittest.TestCase):
+    def test_only_full_interval_and_zero_are_interchangeable(self):
+        verify = combat_replay.verified_combat_frame
+        for interval, names in (
+                (2, "LASTING_CANDY PAELS_WING"),
+                (3, "HAPPY_FLOWER KUNAI KUSARIGAMA LETTER_OPENER ORNAMENTAL_FAN PENDULUM SHURIKEN TOY_BOX"),
+                (4, "IRON_CLUB POLLINOUS_CORE"), (5, "BOOK_OF_FIVE_RINGS FAKE_HAPPY_FLOWER JOSS_PAPER"),
+                (10, "GALACTIC_DUST NUNCHAKU PEN_NIB TUNING_FORK")):
+            for name in names.split():
+                with self.subTest(relic=name):
+                    zero = combat_counters((name, 0))
+                    full = combat_counters((name, interval))
+                    self.assertTrue(verify(zero, full))
+                    self.assertTrue(verify(full, zero))
+                    for wrong in (-1, interval - 1, interval + 1, interval * 2):
+                        self.assertFalse(verify(zero, combat_counters((name, wrong))))
+                    self.assertFalse(verify(combat_counters((name, 1)), full))
+                    # Live observations still use the original direction and counter.
+                    self.assertEqual(combat_replay._classify_relic_counter_diff(zero, full), "transient")
+                    self.assertIsNone(combat_replay._classify_relic_counter_diff(full, zero))
+                    self.assertEqual(parse_frame(full).table(s.Table.RELICS)[0, s.RelicCol.COUNTER], interval)
+
+    def test_limits_countdowns_and_single_use_thresholds_are_not_cycles(self):
+        for name, amount in (("POCKETWATCH", 3), ("VELVET_CHOKER", 6), ("STONE_CALENDAR", 7),
+                             ("METRONOME", 7), ("PAELS_TOOTH", 5), ("WINGED_BOOTS", 3), ("GIRYA", 3)):
+            with self.subTest(relic=name):
+                self.assertFalse(combat_replay.verified_combat_frame(
+                    combat_counters((name, 0)), combat_counters((name, amount))))
+
+    def test_reset_requires_trusted_identity_and_unchanged_non_counter_fields(self):
+        verify = combat_replay.verified_combat_frame
+        empty, full = ("KUSARIGAMA", 0), ("KUSARIGAMA", 3)
+        for kw in (dict(combat=False), dict(owner=1), dict(flags=s.RelicFlag.USED_UP),
+                   dict(status="Disabled"), dict(variable=4)):
+            self.assertFalse(verify(combat_counters(empty, **kw), combat_counters(full, **kw)))
+        for other in (combat_counters(full, gold=51), combat_counters(full, status="Active"),
+                      combat_counters(("KUNAI", 3)), combat_counters(full, flags=s.RelicFlag.WAX)):
+            self.assertFalse(verify(combat_counters(empty), other, next_match=True))
+        for field in (s.H.VOCAB_HASH, s.H.CATALOG_HASH):
+            blobs = [bytearray(combat_counters(item)) for item in (empty, full)]
+            for data in blobs:
+                struct.pack_into("<i", data, field * 4, 0)
+            self.assertFalse(verify(*map(bytes, blobs)))
+        host, recorded = combat_counters(empty), combat_counters(full)
+        with patch.object(combat_replay, "_counter_catalog", return_value=None):
+            self.assertFalse(verify(host, recorded))
+            self.assertTrue(verify(host, recorded, next_match=True))
+        both = combat_counters(full, ("PEN_NIB", 10))
+        self.assertTrue(verify(combat_counters(empty, ("PEN_NIB", 0)), both))
+        self.assertFalse(verify(combat_counters(empty, ("PEN_NIB", 0)),
+                                combat_counters(full, ("PEN_NIB", 9))))
+
+    def test_consecutive_resets_need_no_later_scan_but_cannot_certify_other_differences(self):
+        digests, steps, files = [], [], {}
+        for i, (name, count) in enumerate((("PEN_NIB", 9), ("KUSARIGAMA", 3), ("HAPPY_FLOWER", 3)), 1):
+            host = combat_counters((name, 0))
+            files["s", i] = Mock(read_bytes=Mock(return_value=combat_counters((name, count))))
+            digests.append(dict(seq=i, session="s", serial=i, bodySha=hashlib.sha256(host[64:]).hexdigest()))
+            steps.append(dict(frame=base64.b64encode(host).decode()))
+        result = combat_replay.verify_frame_digests(digests, None, steps, files=files)
+        self.assertEqual((result["matched"], result["trigger_resets"], result["transient_relic"]), (0, 2, 2))
+        self.assertEqual([e["serial"] for e in result["mismatched"]], [1])
+        required = {("s", 3): (3, digests[-1]["bodySha"])}
+        result = combat_replay.verify_frame_digests(digests[1:], None, steps, files=files, required=required)
+        self.assertEqual([e["serial"] for e in result["mismatched"]], [3])
+
     def test_lag_requires_convergence_or_terminal_evidence(self):
         host = frame(counter=0, combat=True).payload
         delayed = frame(counter=3, combat=True).payload

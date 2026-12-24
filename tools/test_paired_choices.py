@@ -16,6 +16,49 @@ def estimate(simulate, legal=(0, 1)):
 
 
 class SamplingTests(unittest.TestCase):
+    def test_room_simulation_finishes_rewards_and_does_not_reopen_a_skipped_offer(self):
+        kinds = SimpleNamespace(CARD_SELECT=1, CONFIRM=2, CARD_REWARD=3, BUNDLE=4, CRYSTAL=5, REWARD=6,
+                                EVENT=8, SHOP=9, MAP=10, REST=11)
+        schema = SimpleNamespace(Kind=kinds, H=SimpleNamespace(HOST_US=14), G=SimpleNamespace(IN_COMBAT=0))
+        backend = Mock(schema=schema)
+        replay = object.__new__(room_replay.RoomReplay)
+
+        def frame(kind):
+            return SimpleNamespace(kind=kind, n_actions=2, gvals=[0], relic_digest="r",
+                                   payload=bytes(60) + bytes([kind]))
+
+        replay._native = Mock(side_effect=[frame(k) for k in (5, 6, 3, 6, 8)])
+        rooms = (kinds.EVENT, kinds.REST, kinds.SHOP)
+        backend.evaluate.side_effect = lambda *args: dict(model="test", pwin=.78 if args[1][-1] in rooms else .25,
+                                                          actions=[dict(row=1), dict(row=0)])
+        with (patch.object(room_replay, "complete_layout", return_value=True),
+              patch.object(room_replay, "public_key", return_value=b"same menu")):
+            args = backend, "save", [], 1, 42, None, "test", 9, "DEFECT", "test", {}
+            opening = frame(kinds.EVENT)
+            score, path = replay._score_branch(*args, opening)
+            self.assertEqual(replay._native.call_args.args[2], [1, 1, 1, 1, 0])
+            for room in rooms:
+                with self.subTest(room=room):
+                    replay._native.side_effect = [frame(kinds.REWARD), frame(kinds.REWARD), frame(room)]
+                    settled, direct = replay._score_branch(*args, frame(room))
+                    self.assertEqual((settled, len(direct)), (.78, 3))
+                    replay._native.side_effect = [frame(kinds.REWARD), None]
+                    self.assertIsNone(replay._score_branch(*args, frame(room)))
+            replay._native.side_effect = [frame(6)]
+            picked, child = replay._score_branch(*args, frame(kinds.CARD_REWARD))
+            self.assertEqual((picked, len(child)), (.25, 1))
+            replay._native.side_effect = [frame(7)]
+            self.assertIsNone(replay._score_branch(*args, opening))
+            schema.Table = SimpleNamespace(ACTIONS=1)
+            schema.ActionCol = SimpleNamespace(VERB=0)
+            schema.Verb = SimpleNamespace(CANCEL=3)
+            menu = frame(kinds.CARD_SELECT)
+            menu.table = lambda _: {(1, 0): 3}
+            replay._native.side_effect = [menu, opening]
+            with patch.object(room_replay, "exact_public_match", return_value=True):
+                self.assertIsNone(replay._score_branch(*args, opening))
+        self.assertEqual((score, len(path)), (.78, 5))
+
     def test_death_counts_as_zero_without_hiding_other_estimates(self):
         status, scores = estimate(lambda i, seed: (room_replay.DEATH if i else .126, []))
         self.assertEqual(status, "stable")
@@ -41,7 +84,7 @@ class SamplingTests(unittest.TestCase):
         replay = object.__new__(room_replay.RoomReplay)
         replay._native = Mock(side_effect=[room_replay.DEATH, None])
         backend = Mock()
-        args = (backend, "save", [], 1, 42, None, "context", 1, "REGENT", "test", {})
+        args = (backend, "save", [], 1, 42, None, "context", 1, "REGENT", "test", {}, None)
         self.assertEqual(replay._score_branch(*args), (room_replay.DEATH, []))
         self.assertIsNone(replay._score_branch(*args))
         backend.evaluate.assert_not_called()
@@ -126,7 +169,8 @@ class SamplingTests(unittest.TestCase):
         self.assertIsNone(room_replay.conservative_loss(scores, 1))
 
     def test_visible_bundle_uses_one_legal_continuation_and_reuses_only_identical_peeks(self):
-        kinds = SimpleNamespace(CARD_SELECT=1, CONFIRM=2, CARD_REWARD=3, BUNDLE=4)
+        kinds = SimpleNamespace(CARD_SELECT=1, CONFIRM=2, CARD_REWARD=3, BUNDLE=4, CRYSTAL=5, REWARD=6,
+                                EVENT=8, SHOP=9, MAP=10, REST=11)
         schema = SimpleNamespace(Kind=kinds, H=SimpleNamespace(HOST_US=14), G=SimpleNamespace(IN_COMBAT=0))
         backend = Mock(schema=schema)
         backend.evaluate.side_effect = [
@@ -144,7 +188,7 @@ class SamplingTests(unittest.TestCase):
         cache = {}
         with patch.object(room_replay, "complete_layout", return_value=True):
             results = [replay._score_branch(backend, "save", [5], 2, seed, None,
-                                            "context", 50, "DEFECT", "test", cache)
+                                            "context", 50, "DEFECT", "test", cache, frame(8, 0, 0))
                        for seed in (1, 2, 3)]
         self.assertEqual([x[0] for x in results], [.78, .78, .74])
         self.assertEqual(results[0][1], results[1][1])

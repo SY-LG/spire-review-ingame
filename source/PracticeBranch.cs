@@ -83,11 +83,15 @@ internal sealed class PracticeRoomStep
     public string Label { get; set; } = "";
     public int Index { get; set; } = -1;
     public string RewardId { get; set; } = "";
+    public int? Price { get; set; }
+    public string EventId { get; set; } = "";
+    public string? EventRelicId { get; set; }
+    public string? HistoryKey { get; set; }
     public int Amount { get; set; }
     public bool Rerolled { get; set; }
     public List<PracticeCardSpec> Cards { get; set; } = new();
     public string SubLabel { get; set; } = "";
-    public int SubUpgrade { get; set; }
+    public int SubUpgrade { get; set; } = -1;
     public string Alternative { get; set; } = "";
     public bool Skip { get; set; }
 
@@ -125,7 +129,7 @@ internal sealed class PracticeCardSpec
 {
     public string Id { get; set; } = "";
     public string CardId { get; set; } = "";
-    public int Upgrade { get; set; }
+    public int Upgrade { get; set; } = -1;
 }
 
 internal sealed class PracticeEnemySpec
@@ -239,10 +243,10 @@ internal static class PracticeBranch
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
     private static readonly FieldInfo? RewardsSetField = AccessTools.Field(typeof(NRewardsScreen), "_rewardsSet");
+    private static readonly FieldInfo? CardRewardScreen = AccessTools.Field(typeof(CardReward), "_currentlyShownScreen");
     private static readonly MethodInfo? RewardButtonGetRewardMethod = AccessTools.Method(typeof(NRewardButton), "GetReward");
     private static readonly PropertyInfo? RelicStatusProp = AccessTools.Property(typeof(RelicModel), "Status");
     private static readonly FieldInfo? RelicStatusField = AccessTools.Field(typeof(RelicModel), "_status");
-    private static readonly FieldInfo? SpecialCardRewardCardField = AccessTools.Field(typeof(SpecialCardReward), "_card");
 
     private static PracticeLaunchSpec? _lastSpec;
     private static Action? _closeOverlay;
@@ -392,21 +396,22 @@ internal static class PracticeBranch
     {
         if (!PracticeSandbox.IsIsolated)
             return;
+        var session = PracticeSandbox.SessionId;
         PracticeAdvisorController.ResetAndFreeze("exit_to_main_menu");
         try
         {
             var game = NGame.Instance;
             if (game is not null && GodotObject.IsInstanceValid(game))
             {
+                PracticeSandbox.SetPendingMenuExitReason("manual_exit");
                 await game.ReturnToMainMenu();
-                return;
             }
         }
         catch (Exception ex)
         {
             GD.PushWarning("[SpireReview] ReturnToMainMenu failed during practice exit: " + ex.Message);
         }
-        await PracticeSandbox.ExitAsync("manual_exit");
+        await PracticeSandbox.ExitAsync("manual_exit", session);
     }
 
     private static async Task<(bool Ok, string Message)> LaunchWithSpecAsync(
@@ -548,7 +553,7 @@ internal static class PracticeBranch
             var game = NGame.Instance;
             if (game is not null && GodotObject.IsInstanceValid(game) && PracticeSandbox.OwnsCurrentRunState(sessionId))
             {
-                // Pass the explicit error reason so AfterCleanUpPostfix releases isolation BEFORE LoadMainMenu().
+                // CleanUp can finish before ReturnToMainMenu completes.
                 PracticeSandbox.SetPendingMenuExitReason(reason);
                 await game.ReturnToMainMenu();
             }
@@ -557,8 +562,7 @@ internal static class PracticeBranch
         {
             GD.PushError("[SpireReview] AbortAndReturnToMenuAsync failed: " + ex.Message);
         }
-        if (PracticeSandbox.IsIsolated)
-            await PracticeSandbox.ExitAsync(reason, sessionId);
+        await PracticeSandbox.ExitAsync(reason, sessionId);
     }
 
     private static void NormalizeSingleplayerNetId(SerializableRun save)
@@ -586,21 +590,12 @@ internal static class PracticeBranch
 
     private static void ApplyDisabledMeltedRelics(RunState state, List<PracticeMeltedSlot> disabledMelted)
     {
+        RestoreLoadedRelics(state);
+        if (disabledMelted.Count == 0)
+            return;
         if (state.Players.Count == 0)
-        {
-            if (disabledMelted.Count == 0)
-                return;
             throw new InvalidOperationException("无法恢复熔化遗物状态：玩家列表为空。");
-        }
         var relics = state.Players[0].Relics;
-        foreach (var relic in relics)
-        {
-            // LavaRock.HasTriggered is persisted in .save, but its setter in STS2 v0.115.0
-            // does not restore RelicStatus.Disabled after deserialization.
-            if (relic is MegaCrit.Sts2.Core.Models.Relics.LavaRock { HasTriggered: true } &&
-                relic.Status == RelicStatus.Normal)
-                SetRelicStatus(relic, RelicStatus.Disabled);
-        }
         foreach (var slot in disabledMelted)
         {
             if (slot.Pos < 0 || slot.Pos >= relics.Count)
@@ -611,6 +606,12 @@ internal static class PracticeBranch
                 throw new InvalidOperationException($"恢复熔化遗物状态失败：槽位 {slot.Pos} 预期 {slot.Id}，实际 {relic.Id.Entry}。");
             SetRelicStatus(relic, RelicStatus.Disabled);
         }
+    }
+
+    internal static void RestoreLoadedRelics(RunState state)
+    {
+        foreach (var player in state.Players)
+            SpireReview.Protocol.RelicEvidence.RestoreAfterLoad(player, SetRelicStatus);
     }
 
     private static void SetRelicStatus(RelicModel relic, RelicStatus status)
@@ -672,16 +673,7 @@ internal static class PracticeBranch
             VerifyExpectedState(entry);
             RestoreEntryCounters(player, entry);
         }
-        var claimedRewards = new HashSet<Reward>();
-
-        // Some items open a follow-up prompt. A hidden prompt must not leave
-        // map practice waiting forever behind the fast-forward input blocker.
-        async Task<bool> CompletePurchaseAsync(Task<bool> purchase)
-        {
-            if (forMap)
-                await WaitForRoomAsync(() => purchase.IsCompleted, token, "商店购买尚有未完成的选择，无法恢复选路。");
-            return await purchase;
-        }
+        var claimedRewards = new HashSet<Reward>(ReferenceEqualityComparer.Instance);
 
         foreach (var step in steps)
         {
@@ -699,65 +691,35 @@ internal static class PracticeBranch
                     break;
 
                 case "DiscardPotion":
-                    if (step.Index < 0 || step.Index >= player.PotionSlots.Count)
-                        throw new InvalidOperationException($"房间快进丢弃药水槽位越界：{step.Index}。");
-                    if (player.GetPotionAtSlotIndex(step.Index) is not { } pot)
-                        throw new InvalidOperationException($"房间快进丢弃药水失败：槽位 {step.Index} 为空。");
-                    if (pot.Id.Entry != step.Label)
-                        throw new InvalidOperationException($"房间快进丢弃药水失败：槽位 {step.Index} 的药水与实战不一致。");
-                    await PotionCmd.Discard(pot);
-                    break;
-
                 case "UsePotion":
-                    if (step.Index < 0 || step.Index >= player.PotionSlots.Count)
-                        throw new InvalidOperationException($"房间快进使用药水槽位越界：{step.Index}。");
-                    if (player.GetPotionAtSlotIndex(step.Index) is not { } usePot)
-                        throw new InvalidOperationException($"房间快进使用药水失败：槽位 {step.Index} 为空。");
-                    if (!string.IsNullOrEmpty(step.Label) && usePot.Id.Entry != step.Label)
-                        throw new InvalidOperationException($"房间快进使用药水失败：槽位 {step.Index} 预期 {step.Label}，实际 {usePot.Id.Entry}。");
-                    usePot.EnqueueManualUse(null);
-                    await WaitForRoomAsync(
-                        () => !ReferenceEquals(player.GetPotionAtSlotIndex(step.Index), usePot) &&
-                              run.ActionExecutor.CurrentlyRunningAction is null &&
-                              run.ActionQueueSet.IsEmpty,
-                        token,
-                        $"房间快进使用药水超时：{step.Label}。");
+                    if (step.Index < 0 || step.Index >= player.PotionSlots.Count ||
+                        player.GetPotionAtSlotIndex(step.Index) is not { } pot || pot.Id.Entry != step.Label)
+                        throw new InvalidOperationException($"房间快进失败：槽位 {step.Index} 的药水与实战不一致。");
+                    if (step.Kind == "DiscardPotion")
+                        await PotionCmd.Discard(pot);
+                    else
+                        pot.EnqueueManualUse(null);
+                    await WaitForRoomAsync(() => !ReferenceEquals(player.GetPotionAtSlotIndex(step.Index), pot) &&
+                        run.ActionExecutor.CurrentlyRunningAction is null && run.ActionQueueSet.IsEmpty,
+                        token, $"房间快进药水操作未完成：{step.Label}。");
                     break;
 
                 case "ShopBuy":
+                case "ShopRemoval":
                     if (state.CurrentRoom is not MerchantRoom)
                         throw new InvalidOperationException($"商店快进失败：当前不在商店房间（{state.CurrentRoom?.GetType().Name}）。");
                     {
                         var inv = run.MerchantSynchronizer.GetLocalInventory();
-                        var matches = inv?.AllEntries.Where(e => e.IsStocked && e switch
-                        {
-                            MerchantCardEntry ce => ce.CreationResult?.Card?.Id.Entry == step.Label,
-                            MerchantRelicEntry re => re.Model?.Id.Entry == step.Label,
-                            MerchantPotionEntry pe => pe.Model?.Id.Entry == step.Label,
-                            _ => false
-                        }).ToList();
-                        if (matches is not { Count: > 0 } || (forMap && matches.Count != 1))
-                            throw new InvalidOperationException($"商店快进未能确认目标商品：{step.Label}");
-                        if (!await CompletePurchaseAsync(matches[0].OnTryPurchaseUnsynchronized(inv!)))
-                            throw new InvalidOperationException($"商店快进购买失败（可能金币或栏位不足）：{step.Label}");
-                    }
-                    break;
-
-                case "ShopRemoval":
-                    if (state.CurrentRoom is not MerchantRoom)
-                        throw new InvalidOperationException($"商店删牌快进失败：当前不在商店房间（{state.CurrentRoom?.GetType().Name}）。");
-                    {
-                        var inv = run.MerchantSynchronizer.GetLocalInventory();
-                        var remEntry = inv?.AllEntries.OfType<MerchantCardRemovalEntry>().FirstOrDefault(e => e.IsStocked)
-                            ?? throw new InvalidOperationException("商店快进未找到删牌服务项。");
-                        var selector = RoomCardSelector(step)
-                            ?? throw new InvalidOperationException("商店删牌缺少选牌记录。");
-                        using (run.CardSelectorStack.UseLocalSelector(selector))
-                        {
-                            if (!await CompletePurchaseAsync(remEntry.OnTryPurchaseUnsynchronized(inv!)) ||
-                                selector.RemainingCardPicks != 0 || selector.LastError != null)
-                                throw new InvalidOperationException(selector.LastError ?? $"商店快进删牌失败：{step.SubLabel}");
-                        }
+                        var target = FindShopEntry(inv.AllEntries, step)
+                            ?? throw new InvalidOperationException($"无法唯一核实商店商品或价格：{step.Label}。");
+                        var selector = RoomCardSelector(step);
+                        if (target is MerchantCardRemovalEntry && selector == null)
+                            throw new InvalidOperationException("商店删牌缺少选牌记录。");
+                        using var selection = selector == null ? null : run.CardSelectorStack.UseLocalSelector(selector);
+                        var purchase = target.OnTryPurchaseUnsynchronized(inv);
+                        await WaitForRoomAsync(() => purchase.IsCompleted, token, "商店购买尚有未完成的选择，无法快进。");
+                        if (!await purchase || selector is { RemainingCardPicks: > 0 } || selector?.LastError != null)
+                            throw new InvalidOperationException(selector?.LastError ?? $"商店快进购买失败：{step.Label}。");
                     }
                     break;
 
@@ -767,40 +729,38 @@ internal static class PracticeBranch
                             er.LocalMutableEvent?.CurrentOptions is { Count: > 0 } &&
                             (!forMap || NOverlayStack.Instance?.Peek() is not NRewardsScreen),
                             token, $"事件快进等待选项超时：{step.Label}");
-                        if (state.CurrentRoom is not EventRoom evRoom || evRoom.LocalMutableEvent is not { CurrentOptions: { Count: > 0 } opts })
+                        if (state.CurrentRoom is not EventRoom evRoom ||
+                            evRoom.LocalMutableEvent is not { CurrentOptions: { Count: > 0 } opts } model)
                             throw new TimeoutException($"事件快进等待选项超时：{step.Label}");
 
-                        int idx = -1;
-                        for (int i = 0; i < opts.Count; i++)
-                        {
-                            if (MatchesEventOption(opts[i], step.Label))
-                            {
-                                if (forMap && idx >= 0)
-                                    throw new InvalidOperationException($"事件选项不唯一：{step.Label}");
-                                idx = i;
-                                if (!forMap)
-                                    break;
-                            }
-                        }
-                        if (!forMap && idx < 0 && step.Index >= 0 && step.Index < opts.Count)
-                            idx = step.Index;
-                        if (idx < 0 || (forMap && (opts[idx].IsLocked || opts[idx].IsProceed)))
+                        int idx = FindEventOption(model, step);
+                        if (idx < 0)
                             throw new InvalidOperationException($"事件快进未匹配到选项：{step.Label}");
 
-                        var prevFirstKey = opts[0].TextKey;
                         var selector = RoomCardSelector(step);
                         using var selection = selector == null ? null : run.CardSelectorStack.UseLocalSelector(selector);
-                        run.EventSynchronizer.ChooseLocalOption(idx);
-                        var swNext = Stopwatch.StartNew();
-                        while (PracticeSandbox.IsIsolated &&
-                               state.CurrentRoom is EventRoom er2 &&
-                               er2.LocalMutableEvent?.CurrentOptions is { Count: > 0 } o2 &&
-                               o2[0].TextKey == prevFirstKey &&
-                               NOverlayStack.Instance?.Peek() is not NRewardsScreen &&
-                               swNext.ElapsedMilliseconds < 5000)
+                        if (opts[idx].IsProceed)
                         {
-                            token.ThrowIfCancellationRequested();
-                            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                            // The game invokes real IsProceed options directly.
+                            var proceeding = opts[idx].Chosen();
+                            await WaitForRoomAsync(() => proceeding.IsCompleted, token, "事件后续操作未完成。");
+                            await proceeding;
+                        }
+                        else
+                        {
+                            var prevFirstKey = opts[0].TextKey;
+                            run.EventSynchronizer.ChooseLocalOption(idx);
+                            var swNext = Stopwatch.StartNew();
+                            while (PracticeSandbox.IsIsolated &&
+                                   state.CurrentRoom is EventRoom er2 &&
+                                   er2.LocalMutableEvent?.CurrentOptions is { Count: > 0 } o2 &&
+                                   o2[0].TextKey == prevFirstKey &&
+                                   NOverlayStack.Instance?.Peek() is not NRewardsScreen &&
+                                   swNext.ElapsedMilliseconds < 5000)
+                            {
+                                token.ThrowIfCancellationRequested();
+                                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                            }
                         }
                         if (selector != null)
                             await WaitForRoomAsync(() => selector.RemainingCardPicks == 0, token, "等待事件选牌超时。");
@@ -819,7 +779,7 @@ internal static class PracticeBranch
                             throw new TimeoutException("奖励界面未就绪，无法快进领取奖励。");
 
                         var target = FindMatchingReward(rSet.Rewards, claimedRewards, step)
-                            ?? throw new InvalidOperationException($"奖励快进未找到目标奖励：{step.Label}（{step.RewardId}）");
+                            ?? throw new InvalidOperationException($"无法唯一确认目标奖励：{step.Label}（{step.RewardId}，位置 {step.Index}）。");
 
                         var rewardBtn = FindRewardButton(rw, target);
                         Task SelectReward() => rewardBtn is not null &&
@@ -828,9 +788,10 @@ internal static class PracticeBranch
                         async Task ClaimRewardAsync()
                         {
                             var task = SelectReward();
-                            if (forMap)
-                                await WaitForRoomAsync(() => task.IsCompleted, token, "奖励还有未完成的选择，无法恢复选路。");
+                            await WaitForRoomAsync(() => task.IsCompleted, token, "快进领取奖励时仍有未完成的选择。");
                             await task;
+                            if (!target.SuccessfullySelected)
+                                throw new InvalidOperationException($"游戏未确认领取目标奖励：{step.Label}。");
                             claimedRewards.Add(target);
                         }
                         if (forMap)
@@ -843,9 +804,16 @@ internal static class PracticeBranch
 
                         if (step.Kind == "OpenCardReward")
                         {
-                            _ = SelectReward();
-                            for (int f = 0; f < 4; f++)
-                                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                            var opening = SelectReward();
+                            await WaitForRoomAsync(() => opening.IsCompleted ||
+                                (NOverlayStack.Instance?.Peek() is NCardRewardSelectionScreen screen &&
+                                 ReferenceEquals(CardRewardScreen?.GetValue(target), screen)),
+                                token, "目标选牌界面未就绪。");
+                            if (opening.IsCompleted)
+                            {
+                                await opening;
+                                throw new InvalidOperationException("目标选牌界面未打开或已结束。");
+                            }
                         }
                         else if (target is CardReward)
                         {
@@ -869,8 +837,17 @@ internal static class PracticeBranch
                             {
                                 PracticeCardSelector.SetBypassCardRewardScreen(false);
                             }
-                            if (forMap && (selector.RemainingRewardPicks != 0 || selector.LastError != null))
-                                throw new InvalidOperationException(selector.LastError ?? "未能复现选路前的卡牌奖励。");
+                            if (selector.RemainingRewardPicks != 0 || selector.LastError != null)
+                                throw new InvalidOperationException(selector.LastError ?? "未能复现先前的卡牌奖励。");
+                        }
+                        else if (target is CardRemovalReward or CardUpgradeReward)
+                        {
+                            var selector = RoomCardSelector(step)
+                                ?? throw new InvalidOperationException("删牌或升级奖励缺少实际选牌记录。");
+                            using (run.CardSelectorStack.UseLocalSelector(selector))
+                                await ClaimRewardAsync();
+                            if (selector.RemainingCardPicks != 0 || selector.LastError != null)
+                                throw new InvalidOperationException(selector.LastError ?? "奖励选牌未按实战完成。");
                         }
                         else
                         {
@@ -1045,12 +1022,55 @@ internal static class PracticeBranch
             .Where(p => p.State == MapPointState.Travelable).Select(p => (p.Point.coord.col, p.Point.coord.row)));
     }
 
-    private static bool MatchesEventOption(MegaCrit.Sts2.Core.Events.EventOption opt, string label)
+    private static MerchantEntry? FindShopEntry(IReadOnlyList<MerchantEntry> entries, PracticeRoomStep step)
     {
-        if (string.IsNullOrEmpty(label))
-            return false;
-        var key = opt.HistoryName?.LocEntryKey ?? opt.Title?.LocEntryKey;
-        return string.Equals(key, label, StringComparison.Ordinal);
+        if (step.Index < -1 || string.IsNullOrEmpty(step.Label)) return null;
+        MerchantEntry? match = null;
+        for (int i = 0; i < entries.Count; ++i)
+        {
+            if (step.Index >= 0 && i != step.Index) continue;
+            var entry = entries[i];
+            if (!entry.IsStocked || (step.Price is int price && price != entry.Cost)) continue;
+            bool same = step.Kind == "ShopRemoval"
+                ? entry is MerchantCardRemovalEntry && step.Label is "CARD_REMOVAL" or nameof(MerchantCardRemovalEntry)
+                : entry switch
+                {
+                    MerchantCardEntry card => card.CreationResult?.Card?.Id.Entry == step.Label,
+                    MerchantRelicEntry relic => relic.Model?.Id.Entry == step.Label,
+                    MerchantPotionEntry potion => potion.Model?.Id.Entry == step.Label,
+                    _ => false
+                };
+            if (!same) continue;
+            if (match != null) return null;
+            match = entry;
+        }
+        return match;
+    }
+
+    private static int FindEventOption(EventModel model, PracticeRoomStep step)
+    {
+        bool journal = !string.IsNullOrEmpty(step.EventId);
+        if (model.IsFinished || string.IsNullOrEmpty(step.Label) || step.Index < -1 ||
+            (journal && (step.Index < 0 || step.EventId != model.Id.Entry))) return -1;
+        int match = -1;
+        var options = model.CurrentOptions;
+        for (int i = 0; i < options.Count; ++i)
+        {
+            var option = options[i];
+            if (option.IsLocked || (step.Index >= 0 && i != step.Index)) continue;
+            // Trial's DOUBLE_DOWN opens the abandon-run confirmation. No
+            // recorded answer to that popup belongs to this room step.
+            if (option.IsProceed && model is MegaCrit.Sts2.Core.Models.Events.Trial) continue;
+            var history = option.HistoryName?.LocEntryKey ?? option.Title?.LocEntryKey;
+            // Combat entry may only have a history key. Room steps additionally
+            // identify the actual event, native text key, slot and relic.
+            if (journal ? (option.TextKey != step.Label || option.Relic?.Id.Entry != step.EventRelicId ||
+                           history != step.HistoryKey) : (history != step.Label || option.IsProceed))
+                continue;
+            if (match >= 0) return -1;
+            match = i;
+        }
+        return match;
     }
 
     private static NRewardButton? FindRewardButton(Node root, Reward target)
@@ -1066,56 +1086,52 @@ internal static class PracticeBranch
         return null;
     }
 
-    private static Reward? FindMatchingReward(IEnumerable<Reward> rewards, HashSet<Reward> claimed, PracticeRoomStep step)
+    private static Reward? FindMatchingReward(IReadOnlyList<Reward> rewards, HashSet<Reward> claimed, PracticeRoomStep step)
     {
-        var candidates = rewards.Where(r => !r.SuccessfullySelected && !claimed.Contains(r) && step.Label switch
-        {
-            "GoldReward" => r is GoldReward,
-            "PotionReward" => r is PotionReward,
-            "RelicReward" => r is RelicReward,
-            "CardReward" => r is CardReward,
-            "SpecialCardReward" => r is SpecialCardReward,
-            _ => r.GetType().Name == step.Label
-        }).ToList();
+        bool open = step.Kind == "OpenCardReward";
+        if (step.Index < -1 || step.Index >= rewards.Count || step.Rerolled ||
+            (open && step.Label != nameof(CardReward))) return null;
 
-        if (candidates.Count == 0)
-            return null;
-
-        // Always enforce explicit identity discriminators even when only 1 candidate remains.
-        if (step.Amount > 0)
+        bool HasId(string? id) => !string.IsNullOrEmpty(step.RewardId) && id == step.RewardId;
+        bool MatchesCard(CardReward reward)
         {
-            candidates = candidates.Where(r => r is GoldReward g && g.Amount == step.Amount).ToList();
+            if (open) return string.IsNullOrEmpty(step.RewardId) || reward.Cards.Any(c => HasId(c.Id.Entry));
+            if (step.Skip || !string.IsNullOrEmpty(step.Alternative))
+                return string.IsNullOrEmpty(step.SubLabel) && string.IsNullOrEmpty(step.RewardId) && step.Cards.Count == 0;
+            return !string.IsNullOrEmpty(step.SubLabel) && step.SubUpgrade >= 0 &&
+                (string.IsNullOrEmpty(step.RewardId) || HasId(step.SubLabel)) &&
+                (step.Cards.Count == 0 || (step.Cards.Count == 1 && step.Cards[0].Id == step.SubLabel &&
+                    step.Cards[0].Upgrade == step.SubUpgrade)) &&
+                reward.Cards.Count(c => c.Id.Entry == step.SubLabel && c.CurrentUpgradeLevel == step.SubUpgrade) == 1;
         }
-        if (!string.IsNullOrEmpty(step.RewardId))
+
+        // Both the journal and the OBS use the original RewardsSet position,
+        // including already claimed entries. Never index a filtered menu.
+        Reward? match = null;
+        for (int i = 0; i < rewards.Count; ++i)
         {
-            candidates = candidates.Where(r => r switch
+            var r = rewards[i];
+            if ((step.Index >= 0 && i != step.Index) || r.SuccessfullySelected || claimed.Contains(r) ||
+                r.GetType().Name != step.Label || (r is not GoldReward && step.Amount != 0)) continue;
+            bool same = r switch
             {
-                RelicReward rr => string.Equals(rr.Relic?.Id.Entry ?? rr.ClaimedRelic?.Id.Entry, step.RewardId, StringComparison.OrdinalIgnoreCase),
-                PotionReward pr => string.Equals(pr.Potion?.Id.Entry, step.RewardId, StringComparison.OrdinalIgnoreCase),
-                CardReward cr => cr.Cards.Any(c => string.Equals(c.Id.Entry, step.RewardId, StringComparison.OrdinalIgnoreCase)),
-                SpecialCardReward sr => SpecialCardRewardCardField?.GetValue(sr) is CardModel sc &&
-                    string.Equals(sc.Id.Entry, step.RewardId, StringComparison.OrdinalIgnoreCase),
+                GoldReward gold => gold.Amount == step.Amount && string.IsNullOrEmpty(step.RewardId),
+                RelicReward relic => HasId(relic.Relic?.Id.Entry),
+                PotionReward potion => HasId(potion.Potion?.Id.Entry),
+                SpecialCardReward special => !step.Skip && string.IsNullOrEmpty(step.Alternative) &&
+                    step.Cards.Count == 1 && HasId(step.Cards[0].Id) && HasId(step.SubLabel) &&
+                    step.SubUpgrade >= 0 && step.Cards[0].Upgrade == step.SubUpgrade &&
+                    RewardActionRecorder.OfferedCard(special) is { } card &&
+                    HasId(card.Id.Entry) && card.CurrentUpgradeLevel == step.SubUpgrade,
+                CardReward reward => MatchesCard(reward),
+                CardRemovalReward or CardUpgradeReward => string.IsNullOrEmpty(step.RewardId),
                 _ => false
-            }).ToList();
+            };
+            if (!same) continue;
+            if (match != null) return null;
+            match = r;
         }
-        if (!string.IsNullOrEmpty(step.SubLabel))
-        {
-            candidates = candidates.Where(r => r switch
-            {
-                CardReward cr => cr.Cards.Any(c => string.Equals(c.Id.Entry, step.SubLabel, StringComparison.OrdinalIgnoreCase)),
-                SpecialCardReward sr => SpecialCardRewardCardField?.GetValue(sr) is CardModel sc &&
-                    string.Equals(sc.Id.Entry, step.SubLabel, StringComparison.OrdinalIgnoreCase) &&
-                    sc.CurrentUpgradeLevel == step.SubUpgrade,
-                _ => false
-            }).ToList();
-        }
-
-        // Only succeed if a unique match remains (or OpenCardReward without card discriminator).
-        if (candidates.Count == 1)
-            return candidates[0];
-        if (candidates.Count > 1 && string.Equals(step.Kind, "OpenCardReward", StringComparison.Ordinal))
-            return candidates[0];
-        return null;
+        return match;
     }
 
     private static bool TryHandleBundleOverlay(PracticeCardSelector? selector)

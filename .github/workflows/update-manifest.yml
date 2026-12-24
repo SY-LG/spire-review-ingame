@@ -1,0 +1,36 @@
+name: Update release manifest
+
+on:
+  release:
+    types: [published, edited, unpublished, deleted, released, prereleased]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: update-manifest
+
+jobs:
+  refresh:
+    if: github.repository == 'hjhxe/spire-review-ingame'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 9.0.x
+      - name: Verify published releases against main
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: dotnet run --project tools/updates --configuration Release
+      - name: Publish only the manifest
+        run: |
+          if [[ -z "$(git status --porcelain -- update.json)" ]]; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- update.json
+          git commit -m 'Refresh stable release manifest'
+          git push origin HEAD:main

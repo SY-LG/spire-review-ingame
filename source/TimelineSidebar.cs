@@ -46,18 +46,14 @@ internal sealed partial class ReviewView
         _collapse.Text=_pile.HasValue?"收起明细":_collapsed?"展开总览":"收起总览";
         _sideSwitch.Text=_showSide?"返回战斗":"对局列表";
         _runTitle.Visible=ready && DetailWidth>595;
-        if(_side.Visible && _selectedRun>=0 && _selectedRun<_runs.ItemCount &&
-            (!wasVisible || !_runs.IsSelected(_selectedRun))){
-            if(!_runs.IsSelected(_selectedRun))_runs.Select(_selectedRun);
-            Callable.From(()=>{
-                if(GodotObject.IsInstanceValid(_runs) && _runs.IsVisibleInTree())_runs.EnsureCurrentIsVisible();
-            }).CallDeferred();
-        }
+        if(_side.Visible && !wasVisible) RevealRun();
     }
     private void PickRun(int index)
     {
-        if(index<0 || index>=_index.Runs.Count || _listTask!=null)return;
+        if(index<0 || index>=_visibleRuns.Count)return;
+        if(_listTask!=null){ SelectRunRow(); return; }
         _selectedRun=index;
+        SelectRunRow();
         Browse();
     }
 }

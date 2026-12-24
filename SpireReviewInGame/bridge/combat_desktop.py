@@ -126,6 +126,7 @@ class DesktopCombatReplayClient:
         disabled_melted: list[dict] | None = None,
         flags: int = 134216475,
         initial_context: dict | None = None,
+        player_frames=None,
         on_heartbeat=None,
         check_cancelled=None,
     ) -> tuple[dict, float]:
@@ -180,14 +181,14 @@ class DesktopCombatReplayClient:
                         peek=False,
                     )
                     chosen = _pick_best_action(res)
-                    observations.append((dec["step"], dec["turn"], chosen, raw))
+                    observations.append((dec["step"], dec["turn"], chosen, raw, res.get("actions"), res.get("pwin")))
                     pwin = float(res.get("pwin") or 0.0)
                     prob = _action_prob(res, chosen)
                     self.pipe.send({"action": chosen, "pwin": pwin, "prob": prob}, STEP_TIMEOUT)
                     continue
                 if event == "done":
                     dt_ms = (time.perf_counter() - t0) * 1000.0
-                    return combat_replay.attach_inventories(msg["data"], observations, engine), dt_ms
+                    return combat_replay.attach_model_steps(msg["data"], observations, engine, player_frames), dt_ms
                 raise RuntimeError(str(msg.get("error") or f"未知战斗重放事件：{event}"))
         finally:
             combat_replay.cleanup_context(engine, game_id)

@@ -28,7 +28,8 @@ def gap_anchor(actions, target):
     return left, right, (session, serial)
 
 
-def _recording(session, serial, following, decoder, *, opening_floor=None, event_count=0):
+def _recording(session, serial, following, decoder, *, opening_floor=None, event_count=0,
+               entries_by_folder=None):
     # The next committed choice may reference the automatic confirmation after
     # a single pick. Supply both scans to the same boundary check as review.
     wanted = {serial}
@@ -40,7 +41,8 @@ def _recording(session, serial, following, decoder, *, opening_floor=None, event
         if following["verb"] == "choice_result":
             wanted.add(number - 1)
     folder = review.ADVISOR / "frames" / session
-    entries = [e for e in review.frame_files(folder) if e[1] <= max(wanted)]
+    source = review.frame_files(folder) if entries_by_folder is None else entries_by_folder.get(session, ())
+    entries = [e for e in source if e[1] <= max(wanted)]
     files = {}
     for path, number, _, _ in entries:
         # The host tells us how many clicks the next committed selection
@@ -67,7 +69,7 @@ def _recording(session, serial, following, decoder, *, opening_floor=None, event
         if number == serial:
             if auto and (frame.n_actions != 1 or actual):
                 raise ValueError("连续操作起点不是唯一的自动动作。")
-            if not auto and not actual and opening_floor is None:
+            if not auto and not actual and opening_floor is None and entries_by_folder is None:
                 raise ValueError("连续操作起点缺少实战决策记录。")
         verb = ""
         if 0 <= chosen < frame.n_actions:
@@ -125,11 +127,14 @@ def verified_prefix(run_path: Path, floor: int, session: str, serial: int, seq: 
         raise ValueError("找不到 SpireAdvisor，无法验证连续操作。")
     decoder = review.RecordingBackend(mod)
     events = bridge._extract_event_choice_keys(run, floor)
+    entries = attempt.get("_frame_entries")
     if opening:
-        files, anchors = _recording(session, serial, None, decoder, opening_floor=floor, event_count=len(events))
+        files, anchors = _recording(session, serial, None, decoder, opening_floor=floor, event_count=len(events),
+                                    entries_by_folder=entries)
     else:
         right = offsets[-1] + 1
-        files, anchors = _recording(session, serial, actions[right] if right < len(actions) else None, decoder)
+        files, anchors = _recording(session, serial, actions[right] if right < len(actions) else None, decoder,
+                                    entries_by_folder=entries)
     anchor = anchors.get(key)
     if not anchor or anchor["floor"] != floor or anchor["round"] != actions[offsets[0]]["round"]:
         raise ValueError("连续操作起点的实录画面缺失或楼层、回合不符。")

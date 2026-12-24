@@ -86,9 +86,8 @@ internal sealed partial class ReviewView
                 ?? v._saved.GetValueOrDefault(_path) ?? _report;
             v._readTask = null;
             v._readRun = null;
-            v._selectedRun = v._index.Runs.FindIndex(run => run.Path == _path);
-            if (v._selectedRun >= 0) v._runs.Select(v._selectedRun);
-            else v._runs.DeselectAll();
+            v._selectedRun = v._visibleRuns.FindIndex(run => run.Path == _path);
+            v.RevealRun();
 
             // Set both run identifiers and the tab before Display so SwitchLab
             // treats this as a refresh, not a transition from another page.

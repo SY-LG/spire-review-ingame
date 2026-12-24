@@ -9,6 +9,7 @@ internal sealed partial class ReviewView
 {
     private const string AiDecision = "AI 决策";
     private const string AiTakeover = "AI 托管";
+    private const string WaitingForBattle = "等待计算…";
     private bool _expanded = true;
     // Changing the dropdown is a draft. Only Start can commit it to _first.
     private int _startChoice = 1;
@@ -36,10 +37,10 @@ internal sealed partial class ReviewView
 
     private void ComparisonControls(HBoxContainer line)
     {
+        if (MissingLegacyCombat(_floor)) return;
         if (Valid(Result(0)) || _combatPanel.Running(_run, _floor, 0)) return;
-        bool retry = _errorsAB.ContainsKey((_run!, _floor, 0));
-        if (_autoDiff && !retry) return;
-        Pick(line, retry ? "重试分歧" : "分析本场分歧", () => RequestLab(0),
+        if (!_errorsAB.ContainsKey((_run!, _floor, 0))) return;
+        Pick(line, "重试分歧", () => RequestLab(0),
             disabled: _combatPanel.ManualBusy, tip: "从每个实战回合初出发，独立模拟一回合");
     }
 
@@ -53,20 +54,20 @@ internal sealed partial class ReviewView
         _dirty = true;
     }
 
-    private void RenderBattleComparison(int[] real, JsonElement diff, JsonElement replay, int y)
+    private void RenderBattleComparison(int[] real, JsonElement diff, JsonElement replay, int y, ModelStep? model)
     {
         if (_hands.Length > 0) PlotHands();
         var nav = Row(_lab, 8);
         var turn = Turn(diff, _round);
         if (_startChoice != _first) replay = default;
         var runTurn = Turn(replay, _round);
-        var summary = TurnStatus(turn);
+        var summary = _expanded ? "" : TurnStatus(turn);
         if (!_expanded && DetailWidth >= 820)
         {
             var single = Yes(turn, "ok") ? Num(turn, "modelHpAfter") : null;
             summary += $"   ·   回合末    实战 {Number(ActualHp(_round, diff))}    {AiDecision} {Number(single)}    {AiTakeover} {Number(ReplayHp(replay, _round))} HP";
         }
-        HandNav(nav, summary);
+        HandNav(nav, summary, model);
         Pick(nav, _expanded ? "收起打法  ▴" : "展开打法  ▾", () =>
         {
             _expanded = !_expanded;
@@ -75,7 +76,7 @@ internal sealed partial class ReviewView
         }, _expanded);
 
         foreach (int start in new[] { 0, _startChoice })
-            if (_errorsAB.TryGetValue((_run!, _floor, start), out var error))
+            if (_errorsAB.TryGetValue((_run!, _floor, start), out var error) && error != CombatReviewPanel.Stopped)
                 TextCell(_lab, (start == 0 ? "分歧分析 · " : $"T{start} 托管 · ") + error, 14, Red, wrap: true);
 
         var body = HandArea(_lab, y);
@@ -84,23 +85,33 @@ internal sealed partial class ReviewView
             var panel = Surface(body, 0);
             ComparisonRows(Vertical(panel, Compact ? 3 : 5), real, turn, replay, runTurn, DetailWidth >= 620);
         }
-        Hands(body);
+        Hands(body, model);
     }
 
     private string TurnStatus(JsonElement turn)
     {
+        if (MissingLegacyCombat(_floor)) return "旧版录制缺少战斗操作，仅显示实战记录";
         if (Yes(turn, "ok")) return "";
         if (Valid(turn))
             return Field(turn, "error").ValueKind == JsonValueKind.String
                 ? "对比失败 · " + Field(turn, "error").GetString() : "对比失败";
         if (Valid(Result(0))) return "无对应实战回合";
-        if (_errorsAB.ContainsKey((_run!, _floor, 0))) return "分歧分析失败";
-        if (_combatPanel.Running(_run, _floor, 0)) return "分歧分析中…";
-        if (!_autoDiff) return "尚未对比";
-        if (_queueRun == _run && _scanError.Length > 0) return "无法读取战斗录制";
-        if (_queueRun == _run && _recorded != null && !_recorded.ContainsKey(_floor))
-            return "缺少战斗录制，当前版本无法复盘";
-        return _paused ? "分歧已暂停" : "分歧排队中";
+        return BattleProgress(0);
+    }
+
+    private string BattleProgress(int start)
+    {
+        if (_errorsAB.TryGetValue((_run!, _floor, start), out var error))
+            return error == CombatReviewPanel.Stopped ? error : "计算失败，请重试";
+        if (_combatPanel.Running(_run, _floor, start)) return "正在计算…";
+        if (_combatPanel.Waiting(_run, _floor, start)) return WaitingForBattle;
+        if (_queueRun != _run) return "";
+        if (_scanError.Length > 0) return "无法读取战斗录制";
+        if (_recorded != null && !_recorded.ContainsKey(_floor)) return "缺少录制数据，无法计算";
+        // Only opened comparisons and T1 takeovers enter the automatic queue.
+        if (start == 0 ? !_diffRequested.Contains(_floor) : start != 1 || !_jobs.Contains(_floor))
+            return "";
+        return _paused ? "分析已暂停" : WaitingForBattle;
     }
 
     // The badge belongs to the two independently compared rows, never to the takeover.
@@ -161,16 +172,22 @@ internal sealed partial class ReviewView
                 var after = link.ActionAfterPwin;
                 string tip = name + (picker ? " · 选牌全程" : "") + $"\n{Pc(before)} → {Pc(after)}";
                 if (after - before is { } delta) tip += "   " + Delta(delta);
-                var button = ActionButton(flow, name, () => ChooseHand(link), link.Id == _handId, Ink, tip);
+                var button = ActionButton(flow, name, () => ChooseHand(link), !ViewingModel && link.Id == _handId, Ink, tip);
                 button.AccessibilityName = $"实战第 {Array.IndexOf(_hands, link) + 1} 手 · {name}";
             }
         }
         RuleAB(pair);
         var (one, _) = Route(pair, AiDecision, AiPurple, aiHp, horizontal, false);
         if (compared) ModelActions(one, turn, Lens.Rounds);
+        else if (TurnStatus(turn) is { Length: > 0 } status) TextCell(one, status, 14, Muted, wrap: true);
 
         RuleAB(list);
         var (continuous, options) = Route(list, AiTakeover, AiPurple, ReplayHp(replay, _round), horizontal);
+        if (MissingLegacyCombat(_floor))
+        {
+            TextCell(continuous, "本局缺少战斗操作记录，无法托管。", 14, Muted, wrap: true);
+            return;
+        }
         var controls = Row(options, 6);
         var starts = real.Append(1).Distinct().Order().ToArray();
         var menu = Menu(controls, starts.Select(t => $"从 T{t} 起").ToArray(),
@@ -187,23 +204,18 @@ internal sealed partial class ReviewView
             TextCell(controls, "最终 " + Outcome(replay, "model"), 14, AiPurple, right: horizontal, wrap: true)
                 .TooltipText = $"最终结果    实战 {Outcome(replay, "player")}    AI {Outcome(replay, "model")}";
         }
-        else if (_combatPanel.Running(_run, _floor, _startChoice))
-            TextCell(controls, "托管中…", 14, AiPurple, right: horizontal);
         else
-            Pick(controls, "开始重打", StartTakeover, disabled: _combatPanel.ManualBusy, padding: 3,
-                tip: $"从第 {_startChoice} 回合初托管至战斗结束，优先使用已有结果");
-
-        if (!Valid(replay)) return;
-        if (_round < _first) TextCell(continuous, "接管前 · 沿用实战", 14, Muted);
-        else if (Valid(runTurn))
         {
-            var single = Field(turn, "modelActions");
-            // Equal labels do not imply equal targets, card instances or inventories.
-            if (compared && single.ValueKind == JsonValueKind.Array && Field(runTurn, "actions").ValueKind == JsonValueKind.Array &&
-                JsonElement.DeepEquals(single, Field(runTurn, "actions")))
-                TextCell(continuous, $"操作与明细同 {AiDecision}", 14, Muted);
-            else ModelActions(continuous, runTurn, Lens.Replay);
+            var progress = Valid(Result(_startChoice)) ? "" : BattleProgress(_startChoice);
+            if (progress.Length > 0) TextCell(continuous, progress, 14, Muted, wrap: true);
+            if (!_combatPanel.Running(_run, _floor, _startChoice) && !_combatPanel.Waiting(_run, _floor, _startChoice))
+                Pick(controls, progress == WaitingForBattle ? "优先计算" : "开始重打", StartTakeover,
+                    disabled: _combatPanel.ManualBusy, padding: 3,
+                    tip: $"从第 {_startChoice} 回合初托管至战斗结束，优先使用已有结果");
+            return;
         }
+        if (_round < _first) TextCell(continuous, "接管前 · 沿用实战", 14, Muted);
+        else if (Valid(runTurn)) ModelActions(continuous, runTurn, Lens.Replay);
         else TextCell(continuous, "没有对应的托管回合", 14, Muted);
     }
 
@@ -268,13 +280,15 @@ internal sealed partial class ReviewView
         {
             int index = count++;
             var name = SequenceLabel(CombatReviewPanel.FormatModelAction(action));
-            if (!Valid(Field(action, "inventory"))) { PlainAction(flow, name, AiPurple); continue; }
+            if (!CanInspect(action)) { PlainAction(flow, name, AiPurple); continue; }
             bool selected = _pile.HasValue && _pileLens == source && _aiStep == index;
+            string tip = selected ? "再次点击返回实战" : Valid(Field(action, "before"))
+                ? "查看 AI 操作前的局面、牌堆与备选" : "旧版仅记录了遗物和牌堆";
             var button = ActionButton(flow, name, () =>
             {
                 if (selected) CloseInventory();
                 else OpenPile(_pile ?? Pile.Draw, index, source);
-            }, selected, AiPurple, name + "\n查看 AI 操作前的遗物和牌堆");
+            }, selected, AiPurple, name + "\n" + tip);
             button.AccessibilityName = (source == Lens.Rounds ? AiDecision : AiTakeover) + $"第 {index + 1} 手 · {name}";
         }
         if (count == 0) TextCell(parent, "没有操作记录", 14, Muted);

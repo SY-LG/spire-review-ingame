@@ -13,10 +13,8 @@ internal sealed partial class ReviewView
 {
     private static readonly string ReviewHome = Path.Combine(
         System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),"SpireReview");
-    private static string AutoPath => Path.Combine(ReviewHome,"auto-replay.disabled");
-    private static string AutoDiffPath => Path.Combine(ReviewHome,"auto-diff.disabled");
-    private bool _autoEnabled = !File.Exists(AutoPath), _autoDiff = !File.Exists(AutoDiffPath);
-    private bool _paused, _queueDirty;
+    private static string ParallelBattlePath => Path.Combine(ReviewHome,"parallel-battles.enabled");
+    private bool _paused, _queueDirty, _cacheScanned;
     // Only battles opened in this report are queued for an independent comparison.
     private readonly List<int> _diffRequested = new();
     private string? _queueRun;
@@ -34,36 +32,23 @@ internal sealed partial class ReviewView
     private Label _autoInfo = null!;
     private Button _pause = null!;
 
-    private void SetAuto(bool on)
+    private void SetBattleParallel(bool on)
     {
-        _autoEnabled=on;
-        if(!on && _combatPanel.AutomaticReplay) _combatPanel.StopAutomatic();
-        SaveAutomatic(AutoPath, on, "AI 托管");
-    }
-
-    private void SetAutoDiff(bool on)
-    {
-        _autoDiff=on;
-        if(!on){
-            _diffRequested.Clear();
-            if(_combatPanel.AutomaticDiff) _combatPanel.StopAutomatic();
-        }
-        SaveAutomatic(AutoDiffPath, on, "AI 分歧");
-    }
-
-    private void SaveAutomatic(string file, bool on, string label)
-    {
-        if(on) _paused=false;
+        _combatPanel.Parallel=on;
         _dirty=_queueDirty=true;
         try {
             Directory.CreateDirectory(ReviewHome);
-            if(on) File.Delete(file);
-            else File.WriteAllText(file,"off");
+            if(on) File.WriteAllText(ParallelBattlePath,"on");
+            else File.Delete(ParallelBattlePath);
         } catch(Exception ex) {
-            _notes.Text=label+"设置仅本次生效，无法保存："+ex.Message;
+            _notes.Text="战斗复盘加速设置仅本次生效，无法保存："+ex.Message;
             _notes.Visible=true;
         }
     }
+
+    // Older reports may lack counters even when combat-actions.jsonl is available.
+    private bool MissingLegacyCombat(int floor) => _report?.Legacy == true &&
+        (_queueRun != _reviewedRun || _recorded == null ? _report.CacheFormat == 12 : !_recorded.ContainsKey(floor));
 
     // Only pair an explicit end with the same final attempt. Missing HP stays unknown.
     // The bridge independently verifies the baseline and validates persistent cache.
@@ -137,8 +122,11 @@ internal sealed partial class ReviewView
             _scanCancel?.Cancel(); _scanCancel?.Dispose(); _scanCancel=null;
             _scan=null; _recorded=null; _scanError="";
             _diffRequested.Clear();
-            _queueRun=path; _paused=false; _jobs=Array.Empty<int>();
+            _queueRun=path; _paused=_cacheScanned=false; _jobs=Array.Empty<int>();
             _queueDirty=_dirty=true;
+            if (path != null && _report?.Legacy == false && !pauseOnReturn)
+                foreach (var key in _resultsAB.Keys.Where(k => k.path == path && k.start is 0 or 1).ToArray())
+                    _resultsAB.Remove(key);
             if(path!=null)
                 foreach(var k in _errorsAB.Keys.Where(k=>k.path==path && k.start is 0 or 1).ToArray())
                     _errorsAB.Remove(k);
@@ -151,14 +139,9 @@ internal sealed partial class ReviewView
             _combatPanel.StopAutomatic();
             _queueDirty=_dirty=true;
         }
-        if(_autoDiff && InLab && _run==path && _floor>0 && !_diffRequested.Contains(_floor)){
+        if(InLab && _run==path && _floor>0 && !_diffRequested.Contains(_floor)){
             _diffRequested.Add(_floor);
             _queueDirty=_dirty=true;
-        }
-        bool analyzing = _reportTask!=null || _pendingAnalysis!=null || _readTask!=null || _listTask!=null;
-        if(analyzing && _combatPanel.AutomaticDiff){
-            _combatPanel.StopAutomatic();
-            _dirty=_queueDirty=true;
         }
         // Progress and counts do not need a redraw on every game frame.
         ulong now=Time.GetTicksMsec();
@@ -170,7 +153,7 @@ internal sealed partial class ReviewView
             _queueDirty=false;
         }
         if(_jobs.Length==0){_autoInfo.Hide();_pause.Hide();return;}
-        _autoInfo.Visible=_autoEnabled || _diffRequested.Count>0;
+        _autoInfo.Visible=true;
         if(_recorded==null && _scanError.Length==0){
             if(_scan==null){
                 _scanCancel=new CancellationTokenSource();
@@ -182,29 +165,83 @@ internal sealed partial class ReviewView
             catch(Exception e){ _scanError="无法读取战斗录制："+e.Message; }
             _dirty=true;
         }
-        var replay = _autoEnabled ? QueueStatus(path, _jobs, 1) : default;
-        var diff = _autoDiff ? QueueStatus(path, _diffRequested, 0) : default;
-        // Manual takeover already has priority in CombatReviewPanel. A new report
-        // or a newly available whole-fight replay must also preempt an auto diff.
-        if(replay.Next>0 && _combatPanel.AutomaticDiff) _combatPanel.StopAutomatic();
-        bool comparing = replay.Next==0 && diff.Total>0;
+        bool legacy = _report!.Legacy;
+        if (!legacy && !_cacheScanned && !_paused && !_combatPanel.Busy && _recorded is { Count: > 0 })
+        {
+            _cacheScanned = true;
+            _combatPanel.ReadCaches(path, _jobs.Where(_recorded.ContainsKey).ToArray());
+        }
+        int focus = InLab && _run == path ? _floor : 0;
+        var replay = QueueStatus(path, _jobs, 1, legacy ? 0 : focus);
+        var diff = QueueStatus(path, _diffRequested, 0, focus);
+        if (!legacy && !_paused && _cacheScanned && _combatPanel.CanSchedule)
+            DispatchBattles(path, focus);
+        // Only the legacy analyzer waits for the report and all automatic replays.
+        bool analyzing = _reportTask!=null || _pendingAnalysis!=null || _readTask!=null || _listTask!=null;
+        if (legacy && (analyzing || replay.Next > 0) && _combatPanel.AutomaticDiff)
+            _combatPanel.StopAutomatic();
+        // Keep the active job. At the next free slot, prefer the visible fight,
+        // then requested comparisons over background replays. Either can run first.
+        bool focusedReplay = focus > 0 && replay.Next == focus && diff.Next != focus;
+        bool preferDiff = !legacy && diff.Next > 0 && !focusedReplay;
+        bool comparing = _combatPanel.AutomaticDiff || (!_combatPanel.AutomaticReplay &&
+            (preferDiff || replay.Next == 0 && diff.Total > 0));
         var pending = comparing ? diff : replay;
-        bool waiting = comparing && analyzing;
-        if(pending.Next>0 && !_paused && !waiting && !_combatPanel.Busy){
-            _combatPanel.Request(path, pending.Next, comparing ? 0 : 1, automatic:true);
+        bool waiting = legacy && comparing && analyzing;
+        if(legacy && pending.Next>0 && !_paused && !waiting && !_combatPanel.Busy){
+            _combatPanel.Request(path, pending.Next, comparing ? 0 : 1, automatic:true, legacy:true);
             _dirty=true;
         }
         _pause.Visible=pending.Next>0;
         _pause.Text=_paused?"继续":"暂停";
-        string state=pending.Next!=0 ? _paused?"已暂停":_combatPanel.ManualBusy?"手动优先":
+        string state=_combatPanel.ReadingCaches ? "读取缓存中" : pending.Next!=0 ? _paused?"已暂停":_combatPanel.ManualBusy?"手动优先":
             waiting?"等待整局分析":$"第 {pending.Next} 层" :
             pending.Failed+pending.Missing>0 ? $"{pending.Failed+pending.Missing} 场无结果" : "完成";
         _autoInfo.Text=$"{(comparing?"AI 分歧":AiTakeover)}  {pending.Done}/{pending.Total}   ·   {state}";
         _autoInfo.TooltipText=_scanError.Length>0?_scanError:
             $"成功 {pending.Done} 场，失败 {pending.Failed} 场，缺录制 {pending.Missing} 场。"+(_combatPanel.Busy?"\n"+_combatPanel.Progress:"");
+        if(!legacy && !_paused && pending.Next>0 && !_combatPanel.ManualBusy){
+            if(_combatPanel.LimitReason.Length>0){
+                _autoInfo.TooltipText=_autoInfo.Text+"\n"+_autoInfo.TooltipText;
+                if(_combatPanel.LimitDetail.Length>0) _autoInfo.TooltipText+="\n"+_combatPanel.LimitDetail;
+                _autoInfo.Text=_combatPanel.LimitReason+"，已改为逐场分析";
+            } else if(_combatPanel.ParallelProgress is {Length:>0} progress) {
+                _autoInfo.Text=progress;
+                _autoInfo.TooltipText=$"{AiTakeover} {replay.Done}/{replay.Total} · AI 分歧 {diff.Done}/{diff.Total}\n"+_combatPanel.Progress;
+            }
+        }
     }
 
-    private (int Next,int Done,int Failed,int Missing,int Total) QueueStatus(string path, IReadOnlyList<int> floors, int start)
+    private void DispatchBattles(string path, int focus)
+    {
+        if (_recorded == null) return;
+        void Offer(int floor, int start)
+        {
+            var key = (path, floor, start);
+            if (!_recorded.ContainsKey(floor) || _resultsAB.ContainsKey(key) || _errorsAB.ContainsKey(key)) return;
+            if (_combatPanel.TrySchedule(path, floor, start)) _dirty = true;
+        }
+
+        // Each slot takes a different battle. Keep the focus and open-only rules
+        // even when the other slot is still processing a previous selection.
+        if (focus > 0)
+        {
+            if (_diffRequested.Contains(focus)) Offer(focus, 0);
+            if (_jobs.Contains(focus)) Offer(focus, 1);
+        }
+        foreach (int floor in _diffRequested)
+        {
+            if (!_combatPanel.CanSchedule) return;
+            if (floor != focus) Offer(floor, 0);
+        }
+        foreach (int floor in _jobs)
+        {
+            if (!_combatPanel.CanSchedule) return;
+            if (floor != focus) Offer(floor, 1);
+        }
+    }
+
+    private (int Next,int Done,int Failed,int Missing,int Total) QueueStatus(string path, IReadOnlyList<int> floors, int start, int focus)
     {
         int next=0, done=0, failed=0, missing=0;
         foreach(var floor in floors){
@@ -213,7 +250,7 @@ internal sealed partial class ReviewView
             else if(_resultsAB.ContainsKey(key)) done++;
             else if(_recorded==null || !_recorded.ContainsKey(floor)) missing++;
             else if(next==0 || _combatPanel.Running(path,floor,start)
-                || (start==0 && floor==_floor && !_combatPanel.AutomaticDiff)) next=floor;
+                || (floor==focus && !_combatPanel.Busy)) next=floor;
         }
         return (next,done,failed,missing,floors.Count);
     }
@@ -244,8 +281,8 @@ internal sealed partial class ReviewView
         var ai=Num(sim,"modelFinalHp");
         bool failed=_errorsAB.TryGetValue(key,out var reason);
         bool missing=_queueRun==_run && _recorded!=null && !_recorded.ContainsKey(p.Floor);
-        string state=failed?"重打失败":Valid(sim)?"缺血量":_scanError!=""?"读取失败":missing?"缺录制":
-            _combatPanel.Running(_run,p.Floor,1)?"重打中":!_autoEnabled?"未分析":_paused?"已暂停":"排队中";
+        string state=reason==CombatReviewPanel.Stopped?"已停止":failed?"重打失败":Valid(sim)?"缺血量":_scanError!=""?"读取失败":missing?"缺录制":
+            _combatPanel.Running(_run,p.Floor,1)?"重打中":_paused?"已暂停":"排队中";
         if(failed || !Yes(sim,"ok") || Num(sim,"floor")!=p.Floor || Num(sim,"fromTurn")!=1 || Num(sim,"maxTurns")!=0)
             ai=null;
         if(actual.HasValue && end.HasValue && actual.Value!=end.Value){

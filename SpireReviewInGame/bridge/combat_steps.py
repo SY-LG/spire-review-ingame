@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from collections import defaultdict
 from contextlib import ExitStack
 
 import combat_actions
@@ -47,7 +48,7 @@ def _validated_frames(baseline, attempt, root, decoder):
             or baseline.get("stepsRecorded") != len(actions)
             or baseline.get("hostSteps") != len(steps)):
         raise ValueError("战斗结果、实战操作数或重放帧数不一致")
-    if not gate["l3"]["matched"] and not gate["l3"]["skipped_shared"]:
+    if not any(gate["l3"].get(key) for key in ("matched", "trigger_resets", "skipped_shared")):
         raise ValueError("缺少实战局面校验")
     schema = decoder.schema
     frames = []
@@ -291,6 +292,51 @@ def load_ledger(run, errors):
         return {}
 
 
+def bind_inputs(journal, combat_log, recording):
+    """Index only the committed attempt, after loading the selected branch."""
+    journal.combat_inputs = defaultdict(list)
+    journal.combat_vocab = recording.vocab()
+    for attempts in combat_log.values():
+        attempt = combat_actions.final_attempt(attempts)
+        if attempt is None:
+            continue
+        start = journal.order["combat_begin", attempt["attempt"]]
+        for action in attempt["actions"]:
+            key = _key(action)
+            # A fast first play can still refer to a previous room. A zero
+            # serial has no independent observation and must await replay.
+            if key in journal.frames and journal.order[key] > start:
+                journal.combat_inputs[key].append(action)
+
+
+def recorded_action(journal, key, frame, actual, chosen):
+    """Replace the recorded row only after verifying the source, target and pre-state."""
+    from journal_bind import match_combat_input
+
+    actions = getattr(journal, "combat_inputs", {}).get(key)
+    if not actions:
+        return actual, chosen
+    # The floor worker initializes its own official schema. Python modules
+    # cannot be serialized into the Windows spawn context.
+    from spire import schema
+    if frame.kind != schema.Kind.COMBAT:
+        return actual, chosen
+    # No distinct per-play observations are available in a shared group.
+    # Leave its first input unresolved until _verify_group proves both ends.
+    picked = (match_combat_input(actions[0], frame, schema, journal.combat_vocab)
+              if len(actions) == 1 else None)
+    log = dict(actual)
+    if picked != chosen:
+        log.pop("chosen_label", None)
+    if picked is None:
+        log.pop("chosen", None)
+        return log, -1
+    if chosen >= 0 and picked != chosen:
+        journal.conflicts.add(key)
+    log["chosen"] = picked
+    return log, picked
+
+
 def _plans(ledger, rows, mod):
     names = review.game_choice_titles(mod.parent.parent) if mod else {}
     for attempts in ledger.values():
@@ -300,8 +346,38 @@ def _plans(ledger, rows, mod):
             yield plan
 
 
-def preview(ledger, rows, mod):
+def _mainline_rows(rows, ledger, journal):
+    if journal is None:
+        return rows
+    from run_journal import identity
+
+    covered = {floor for floor, attempts in ledger.items() if attempts and attempts[-1]["actions"]}
+    observed = {r["floor"] for r in rows if r["combat"]}
+    missing = (set(journal.attempts) | observed) - covered
+    for floor in sorted(missing):
+        journal.warn(f"第 {floor} 层缺少主线战斗操作，当前版本无法复盘该场战斗。")
+    retained = [r for r in rows if not r["combat"] or r["floor"] in covered]
+    if covered - observed:
+        # With the entire fight unobserved, merge() would otherwise insert
+        # the block after its rewards. A zero-serial marker locates the block
+        # without creating an observation or supplying any model input.
+        captures = {identity(e): e["_capture"] + .5 for e in journal.actions}
+        for floor in sorted(covered - observed):
+            attempt = ledger[floor][-1]["attempt"]
+            start = journal.order["combat_begin", attempt]
+            for i, row in enumerate(retained):
+                if row["floor"] != floor:
+                    continue
+                position = journal.order.get(_key(row), captures.get(row.get("journal_id"), -1))
+                if position > start:
+                    retained.insert(i, dict(floor=floor, combat=True, id=f"begin/{attempt}", session="", serial=0))
+                    break
+    return retained
+
+
+def preview(ledger, rows, mod, *, journal=None):
     """Use the same identities and ordering while the model is still loading."""
+    rows = _mainline_rows(rows, ledger, journal)
     return combat_ledger.merge(rows, _plans(ledger, rows, mod), [], preview=True) if ledger else rows
 
 
@@ -363,24 +439,24 @@ def _resolve(plan, attempt, groups, gaps, baseline, frames, spans, files, folder
 
 
 def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, backend=None,
-             desktop=False, replay_dir=None, check=lambda: None, ledger=None):
+             desktop=False, replay_dir=None, check=lambda: None, ledger=None, journal=None,
+             entries_by_folder=None):
     """Only start a replay host when a committed input lacks a reliable observation."""
     import bridge
 
-    plans = list(_plans(load_ledger(run, errors) if ledger is None else ledger, rows, mod))
+    if ledger is None:
+        ledger = load_ledger(run, errors)
+        if journal is not None:
+            ledger = journal.filter_combat(ledger)
+    rows = _mainline_rows(rows, ledger, journal)
+    plans = list(_plans(ledger, rows, mod))
     if not plans:
         return rows
     folders = {s.name: s for s in sessions}
-    files = {}
-    duplicates = set()
-    for folder in sessions:
-        for path, n, _, _ in review.frame_files(folder):
-            key = folder.name, n
-            if key in files:
-                duplicates.add(key)
-            files[key] = path
-    for key in duplicates:
-        del files[key]
+    if entries_by_folder is None:
+        entries_by_folder = {f.name: (journal.entries(f) if journal is not None else review.frame_files(f))
+                             for f in sessions}
+    files = combat_replay.index_frames(entries_by_folder)
     client = decoder = None
     archive = room_replay.archive_for(run)
     with ExitStack() as stack:
@@ -408,12 +484,15 @@ def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, 
                 gaps = list(plan.gaps())
                 if not groups and not gaps:
                     continue
-                attempt = combat_replay.prepare_queued_potions(attempt, advisor / "frames")
                 if not archive or not room_replay.available(run, replay_dir):
                     raise ValueError("缺少存档或重放引擎")
-                candidates = combat_replay.find_combat_checkpoint(archive, attempt["act"], floor)
+                if journal is None:
+                    raise ValueError("缺少主线操作日志，无法核对战斗存档")
+                attempt = combat_replay.prepare_queued_potions(dict(attempt, _frame_files=files), advisor / "frames")
+                candidates = combat_replay.find_combat_checkpoint(archive, attempt["act"], floor,
+                                                                  journal=journal, attempt=attempt)
                 if not candidates:
-                    raise ValueError("缺少进房存档")
+                    raise ValueError("缺少主线中可核实的进房存档")
                 if backend is None:
                     backend = review.SpireNetBackend(mod, advisor / "models")
                 engine = backend.prepare(character)

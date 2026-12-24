@@ -25,11 +25,24 @@ public static class Entry
 {
     public static void Init()
     {
-        Callable.From(() => { _ = Attach(); }).CallDeferred();
+        // RefreshButtons loads and caches Continue's DTO during game startup.
+        // Install the read observer before that first menu is constructed.
+        var directory = Path.Combine(System.Environment.GetFolderPath(
+            System.Environment.SpecialFolder.LocalApplicationData), "SpireReview");
+        ReviewDiagnostics.Begin(directory);
+        RunJournal? journal = null;
+        try { journal = new RunJournal(directory); }
+        catch (Exception error)
+        {
+            ReviewDiagnostics.Mark("journal_failed");
+            GD.PushWarning("[SpireReview] 主线操作录制启动失败：" + error.Message);
+        }
+        Callable.From(() => { _ = Attach(directory, journal); }).CallDeferred();
     }
 
-    private static async Task Attach()
+    private static async Task Attach(string dataDirectory, RunJournal? journal)
     {
+        bool attached = false;
         try
         {
             if (Engine.GetMainLoop() is not SceneTree tree)
@@ -41,8 +54,15 @@ public static class Entry
             await game.GameStartupComplete;
             var folder = Path.GetDirectoryName(typeof(Entry).Assembly.Location)
                 ?? throw new InvalidOperationException("找不到复盘 Mod 文件夹。");
-            var dataDirectory = Path.Combine(System.Environment.GetFolderPath(
-                System.Environment.SpecialFolder.LocalApplicationData), "SpireReview");
+            RoomActionRecorder? rooms = null;
+            try
+            {
+                if (journal != null) rooms = new RoomActionRecorder();
+            }
+            catch (Exception error)
+            {
+                RunJournal.ReportError("房间操作录制启动失败，" + error.Message);
+            }
             ReplayCheckpointRecorder? checkpoints = null;
             try
             {
@@ -50,16 +70,16 @@ public static class Entry
             }
             catch (Exception error)
             {
-                GD.PushWarning("[SpireReview] 房间存档录制启动失败：" + error.Message);
+                RunJournal.ReportError("房间存档录制启动失败，" + error.Message);
             }
             RewardActionRecorder? rewards = null;
             try
             {
-                rewards = new RewardActionRecorder(dataDirectory);
+                if (journal != null) rewards = new RewardActionRecorder();
             }
             catch (Exception error)
             {
-                GD.PushWarning("[SpireReview] 奖励动作录制启动失败：" + error.Message);
+                RunJournal.ReportError("奖励动作录制启动失败，" + error.Message);
             }
             DecisionRecorder? decisions = null;
             try
@@ -78,7 +98,7 @@ public static class Entry
             }
             catch (Exception error)
             {
-                GD.PushWarning("[SpireReview] 战斗动作录制启动失败：" + error.Message);
+                RunJournal.ReportError("战斗动作录制启动失败，" + error.Message);
             }
             PracticeSandbox.Install();
             try
@@ -89,7 +109,7 @@ public static class Entry
             {
                 GD.PushWarning("[SpireReview] 卡牌奖励快进补丁安装失败：" + error.Message);
             }
-            var view = new ReviewView(tree, new ReviewWorker(folder), checkpoints, combatActions);
+            var view = new ReviewView(tree, new ReviewWorker(folder), checkpoints);
             tree.ProcessFrame += view.Tick;
             tree.Root.TreeExiting += () =>
             {
@@ -99,19 +119,32 @@ public static class Entry
                 rewards?.Dispose();
                 decisions?.Dispose();
                 combatActions?.Dispose();
+                rooms?.Dispose();
+                journal?.Dispose();
                 PracticeSandbox.Uninstall();
             };
+            attached = true;
+            ReviewDiagnostics.Mark("ready");
             GD.Print("[SpireReview] Game review overlay ready (F4).");
         }
         catch (Exception error)
         {
             GD.PushError("[SpireReview] " + error);
         }
+        finally
+        {
+            if (!attached)
+            {
+                ReviewDiagnostics.Mark("attach_failed");
+                journal?.Dispose();
+            }
+        }
     }
 }
 
 internal sealed class ReviewWorker : IDisposable
 {
+    public const string AllTargets = "*";
     private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true };
     private readonly string _bridge;
     private readonly string _python;
@@ -122,7 +155,6 @@ internal sealed class ReviewWorker : IDisposable
     private volatile string? _priorityPath;
     public volatile string Progress = "";
     public bool ParallelFloors { get; set; } = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_WORKERS") == "2";
-    public bool ChoicesFirst { get; set; } = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_PRIORITY") == "choices";
     public string BridgePath => _bridge;
     public string PythonPath => _python;
 
@@ -142,24 +174,34 @@ internal sealed class ReviewWorker : IDisposable
         _analysisCancellation = new CancellationTokenSource();
         var token = _analysisCancellation.Token;
         Interlocked.Exchange(ref _preview, null);
-        // Snapshot the UI preferences now. Toggling while browsing never changes an active job.
+        // Toggling acceleration while browsing never changes an active job.
         var workers = ParallelFloors && deepSource == null ? 2 : 1;
-        var choicesFirst = ChoicesFirst;
-        return _activeAnalysis = Task.Run(() => Run<Report>("analyze", path, refresh, token, deepSource,
-            workers, choicesFirst));
+        return _activeAnalysis = Task.Run(() => Run<Report>("analyze", path, refresh, token, deepSource, workers));
     }
 
     public void CancelAnalysis() => _analysisCancellation?.Cancel();
 
-    public static async Task<Report?> ReadSaved(string run, int format, int revision)
+    public static async Task<Report?> ReadSaved(string run, int format, int revision, string bucket = "battle-inventory")
     {
+        // The list supplies a storage key, never an arbitrary filesystem path.
+        string? folder = bucket switch
+        {
+            "original" when format is 12 or 13 or 17 => "",
+            "legacy-0143" when format == 22 => bucket,
+            "journal-0150/24" when format == 24 => bucket,
+            "journal-0150" when format == 23 => bucket,
+            "battle-inventory" => bucket,
+            _ => null
+        };
+        // Rebuild old summed recommendations from the recording when replay is available.
+        if (folder == null || (format == 23 && revision > 0)) return null;
         try
         {
             await using var input = new FileStream(run, FileMode.Open, System.IO.FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete, bufferSize: 16384, useAsync: true);
             var hash = Convert.ToHexString(await SHA256.HashDataAsync(input).ConfigureAwait(false)).ToLowerInvariant();
             var path = Path.Combine(System.Environment.GetFolderPath(
-                System.Environment.SpecialFolder.LocalApplicationData), "SpireReview", "reports", "battle-inventory", hash + ".json");
+                System.Environment.SpecialFolder.LocalApplicationData), "SpireReview", "reports", folder, hash + ".json");
             var report = await ReadPreview(path, CancellationToken.None).ConfigureAwait(false);
             if (report is null || format <= 0 || report.CacheFormat != format ||
                 (revision > 0 && report.ReplayRevision != revision) || string.IsNullOrEmpty(report.SavedAt) ||
@@ -186,7 +228,7 @@ internal sealed class ReviewWorker : IDisposable
     }
 
     private async Task<T> Run<T>(string command, string? run, bool refresh = false,
-        CancellationToken cancellation = default, string? deepSource = null, int workers = 1, bool choicesFirst = false)
+        CancellationToken cancellation = default, string? deepSource = null, int workers = 1)
     {
         Progress = command == "list" ? "正在读取对局…" : "正在读取录制…";
         var scratch = Path.Combine(System.Environment.GetFolderPath(
@@ -198,6 +240,10 @@ internal sealed class ReviewWorker : IDisposable
         var cancel = Path.Combine(job.FullName, "cancel");
         var stopping = false;
         var displayedPreview = false;
+        var elapsed = Stopwatch.StartNew();
+        string status = "fail";
+        int? exitCode = null;
+        ReviewDiagnostics.Mark(command + "_start");
         try
         {
             var start = new ProcessStartInfo
@@ -216,7 +262,7 @@ internal sealed class ReviewWorker : IDisposable
             if (run is not null)
             {
                 start.Environment["SPIRE_REVIEW_WORKERS"] = workers.ToString(CultureInfo.InvariantCulture);
-                start.Environment["SPIRE_REVIEW_PRIORITY"] = choicesFirst ? "choices" : "normal";
+                start.Environment["SPIRE_REVIEW_PRIORITY"] = "normal";
                 start.ArgumentList.Add("--run");
                 start.ArgumentList.Add(run);
                 start.ArgumentList.Add("--progressive");
@@ -254,6 +300,7 @@ internal sealed class ReviewWorker : IDisposable
                 if (run is not null)
                 {
                     DateTime lastPreview = default;
+                    string lastProgress = "";
                     while (!exit.IsCompleted)
                     {
                         await Task.WhenAny(exit, Task.Delay(180, deadline.Token)).ConfigureAwait(false);
@@ -264,6 +311,13 @@ internal sealed class ReviewWorker : IDisposable
                             File.WriteAllText(cancel, "stop");
                             stopping = true;
                             deadline.CancelAfter(TimeSpan.FromSeconds(120));
+                        }
+                        // A whole run can contain dozens of separate card menus.
+                        // Keep the stall timeout without cutting off a progressing batch.
+                        if (!stopping && displayedPreview && deepSource == AllTargets && Progress != lastProgress)
+                        {
+                            lastProgress = Progress;
+                            deadline.CancelAfter(TimeSpan.FromMinutes(15));
                         }
                         var timestamp = File.GetLastWriteTimeUtc(preview);
                         if (timestamp == lastPreview || !File.Exists(preview))
@@ -285,6 +339,7 @@ internal sealed class ReviewWorker : IDisposable
             }
             catch (OperationCanceledException)
             {
+                status = cancellation.IsCancellationRequested ? "cancel" : "timeout";
                 if (!process.HasExited)
                 {
                     try { process.Kill(entireProcessTree: true); }
@@ -295,6 +350,7 @@ internal sealed class ReviewWorker : IDisposable
                     ? $"复盘计算已停止或超时。最后进度：{Progress}"
                     : $"60 秒内未收到录制结果。最后进度：{Progress}");
             }
+            exitCode = process.ExitCode;
             var error = (await stderr.ConfigureAwait(false)).Trim();
             if (process.ExitCode != 0 || !File.Exists(output))
             {
@@ -304,11 +360,15 @@ internal sealed class ReviewWorker : IDisposable
             cancellation.ThrowIfCancellationRequested();
             await using var stream = new FileStream(output, FileMode.Open, System.IO.FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete, bufferSize: 16384, useAsync: true);
-            return await JsonSerializer.DeserializeAsync<T>(stream, Options).ConfigureAwait(false)
+            var result = await JsonSerializer.DeserializeAsync<T>(stream, Options).ConfigureAwait(false)
                 ?? throw new InvalidOperationException("复盘数据为空。");
+            status = "ok";
+            return result;
         }
         finally
         {
+            ReviewDiagnostics.Mark(command + "_" + (cancellation.IsCancellationRequested ? "cancel" : status),
+                exitCode, elapsed.ElapsedMilliseconds);
             if (run is not null)
                 _priorityPath = null;
             foreach (var file in job.EnumerateFiles())
@@ -351,18 +411,18 @@ internal sealed partial class ReviewView : IDisposable
     private readonly SceneTree _tree;
     private readonly ReviewWorker _worker;
     private readonly ReplayCheckpointRecorder? _checkpoints;
-    private readonly CombatActionRecorder? _combatActions;
     private readonly CanvasLayer _layer;
     private readonly Button _open;
     private readonly Control _overlay;
     private Control? _activeDialog;
-    private readonly ItemList _runs;
+    private readonly ScrollContainer _runs;
     private readonly Button _analyze;
     private readonly Button _reanalyze;
     private readonly Button _refresh;
     private readonly Label _captureStatus;
     private readonly Label _mainStatus;
     private readonly Label _backgroundStatus;
+    private readonly Button _diagnose;
     private readonly Label _headline;
     private readonly Label _chartCaption;
     private readonly Label _pointCount;
@@ -371,7 +431,7 @@ internal sealed partial class ReviewView : IDisposable
     private readonly Label _details;
     private readonly Button _viewBattle;
     private readonly VBoxContainer _comparison;
-    private readonly CombatReviewPanel _combatPanel;
+    private readonly CombatScheduler _combatPanel;
     private readonly PracticeTriggerBar _practiceBar;
     private readonly ScrollContainer _detailScroll;
     private readonly Label _notes;
@@ -396,6 +456,8 @@ internal sealed partial class ReviewView : IDisposable
     private Report? _analysisPreview;
     private RunChoice? _pendingAnalysis;
     private bool _pendingRefresh;
+    private bool _deepAnalysis;
+    private readonly Dictionary<string, string> _analysisIssues = new(StringComparer.OrdinalIgnoreCase);
     private Task<Report?>? _readTask;
     private RunChoice? _readRun;
     private bool _readMayAnalyze;
@@ -403,6 +465,7 @@ internal sealed partial class ReviewView : IDisposable
     private readonly Dictionary<string, Report> _saved = new(StringComparer.OrdinalIgnoreCase);
     private string? _reviewedRun;
     private RunIndex _index = new();
+    private List<RunChoice> _visibleRuns = new();
     private Report? _report;
     private IReadOnlyList<Position> _points = Array.Empty<Position>();
     private readonly List<string?> _targets = new();
@@ -414,15 +477,14 @@ internal sealed partial class ReviewView : IDisposable
     private readonly Button _zoom;
     private int _selectedRun = -1;
     private Tab _tab;
-    private enum Tab { Curve, Battles }
+    private enum Tab { Curve, Battles, Rating }
     private readonly record struct ListScroll(string? Anchor, double Offset, double Value);
 
-    public ReviewView(SceneTree tree, ReviewWorker worker, ReplayCheckpointRecorder? checkpoints, CombatActionRecorder? combatActions = null)
+    public ReviewView(SceneTree tree, ReviewWorker worker, ReplayCheckpointRecorder? checkpoints)
     {
         _tree = tree;
         _worker = worker;
         _checkpoints = checkpoints;
-        _combatActions = combatActions;
         _font = CreateFont();
         _layer = new CanvasLayer { Layer = 115, Name = "SpireReviewInGame" };
         _tree.Root.AddChild(_layer);
@@ -455,9 +517,15 @@ internal sealed partial class ReviewView : IDisposable
         var title = Label("尖塔复盘", 32, Gold);
         title.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         header.AddChild(title);
+        _diagnose = Button("安装自检");
+        _diagnose.Visible = false;
+        _diagnose.Pressed += OpenDiagnostics;
+        header.AddChild(_diagnose);
+        _versionButton = Button("");
+        header.AddChild(_versionButton);
         var settings = Button("");
         settings.CustomMinimumSize = new Vector2(42, 34);
-        settings.TooltipText = settings.AccessibilityName = "复算设置";
+        settings.TooltipText = settings.AccessibilityName = "设置";
         settings.Draw += () => DrawGear(settings);
         header.AddChild(settings);
         // The CJK full-width mark has asymmetric side bearings in the game font.
@@ -475,20 +543,9 @@ internal sealed partial class ReviewView : IDisposable
         columns.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
         var sidebar = Surface(columns, SidebarWidth, expand: false);
         sidebar.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
-        var left = Vertical(sidebar, 9);
-        var sidetop = Row(left, 8);
-        var listTitle = Label("已结束对局", 22, Gold);
-        listTitle.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        sidetop.AddChild(listTitle);
-        _refresh = Button("刷新");
-        sidetop.AddChild(_refresh);
-        _refresh.Pressed += Refresh;
-        _runs = ListWidget();
-        _runs.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
-        left.AddChild(_runs);
-        _runs.ItemSelected += id => PickRun((int)id);
-        _runs.ItemActivated += id => PickRun((int)id);
-        _captureStatus = Label("尚未读取对局。", 16, Muted, wrap: true);
+        var left = Vertical(sidebar, 7);
+        (_refresh, _runs) = MountRunList(left);
+        _captureStatus = Label("尚未读取对局。", 14, Muted, wrap: true);
         left.AddChild(_captureStatus);
         var reviewActions = Row(left, 8);
         _analyze = Button("打开这局");
@@ -535,7 +592,7 @@ internal sealed partial class ReviewView : IDisposable
         var tabs = Row(main, 8);
         foreach (var (label, tab) in new (string, Tab)[]
         {
-            ("整局复盘", Tab.Curve), ("战斗复盘", Tab.Battles),
+            ("整局复盘", Tab.Curve), ("战斗复盘", Tab.Battles), ("评价", Tab.Rating),
         })
         {
             var button = Button(label);
@@ -646,15 +703,21 @@ internal sealed partial class ReviewView : IDisposable
         _details = Label("点曲线或左侧一条记录查看。", 17, Ink, wrap: true);
         content.AddChild(_details);
         _comparison = Vertical(content, 6);
-        _combatPanel = new CombatReviewPanel(_worker.BridgePath, _worker.PythonPath);
+        _combatPanel = new CombatScheduler(_worker.BridgePath, _worker.PythonPath)
+        {
+            Parallel = File.Exists(ParallelBattlePath)
+        };
         MountQueue(header);
         MountLab(main, tabs, chartArea, information, sidebar, reportArea);
+        MountRating(main);
         // Keep the practice controls outside the battle panel, which is rebuilt on every selection.
         _practiceBar = new PracticeTriggerBar(
             main, _worker.BridgePath, _worker.PythonPath,
             PreparePractice, Button, Label, Gold, Muted, Line);
 
+        LoadUpdates();
         BuildSettings(settings);
+        BuildUpdates();
         BuildHelp(help);
         Switch(Tab.Curve);
         UpdateActions();
@@ -680,7 +743,7 @@ internal sealed partial class ReviewView : IDisposable
     }
 
     private (VBoxContainer Body, ScrollContainer Scroll, Button Close) BuildDialog(
-        Button opener, string heading, Vector2 size, string note)
+        Button opener, string heading, Vector2 size, string? note = null, bool fitContent = false)
     {
         var shade = new ColorRect
         {
@@ -696,9 +759,6 @@ internal sealed partial class ReviewView : IDisposable
         var panel = new PanelContainer();
         center.AddChild(panel);
         panel.AddThemeStyleboxOverride("panel", Box(Panel, Gold, 2, 20));
-        void Resize() => panel.CustomMinimumSize = new Vector2(
-            Math.Min(size.X, shade.Size.X * .92f), Math.Min(size.Y, shade.Size.Y * .9f));
-        shade.Resized += Resize;
 
         var layout = Vertical(panel, 12);
         var header = Row(layout, 8);
@@ -723,15 +783,26 @@ internal sealed partial class ReviewView : IDisposable
         layout.AddChild(scroll);
         var body = Vertical(scroll, 9);
         body.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        layout.AddChild(Label(note, 15, Muted, wrap: true));
-        opener.Pressed += () =>
+        if (note != null) layout.AddChild(Label(note, 15, Muted, wrap: true));
+        void Resize()
         {
+            var height = Math.Min(size.Y, shade.Size.Y * .9f);
+            if (fitContent)
+                height = Math.Min(height, layout.GetCombinedMinimumSize().Y + body.GetCombinedMinimumSize().Y + 48);
+            panel.CustomMinimumSize = new Vector2(Math.Min(size.X, shade.Size.X * .92f), height);
+        }
+        shade.Resized += Resize;
+        if (fitContent) body.MinimumSizeChanged += Resize;
+        void Open()
+        {
+            _activeDialog?.Hide();
             _activeDialog = shade;
             Resize();
             shade.Show();
             scroll.ScrollVertical = 0;
             close.GrabFocus();
-        };
+        }
+        opener.Pressed += Open;
         return (body, scroll, close);
     }
 
@@ -749,8 +820,7 @@ internal sealed partial class ReviewView : IDisposable
 
     private void BuildSettings(Button opener)
     {
-        var (body, _, close) = BuildDialog(opener, "复算设置", new Vector2(660, 660),
-            "自动托管和分歧设置保存在本机。并行计算和局外优先从下次分析起生效。");
+        var (body, _, close) = BuildDialog(opener, "设置", new Vector2(680, 750), fitContent: true);
         Button SwitchOption(string name, string description, bool enabled, Action<bool> write)
         {
             var row = Row(Surface(body, 0), 16);
@@ -777,15 +847,34 @@ internal sealed partial class ReviewView : IDisposable
             row.AddChild(toggle);
             return toggle;
         }
-        var parallel = SwitchOption("并行计算", "同时计算两个楼层，会占用更多内存和 CPU。如果游戏卡顿，请关闭此项。",
+        var parallel = SwitchOption("整局复盘加速", "同时分析两个楼层，更早看到完整曲线。下次分析生效。",
             _worker.ParallelFloors, value => _worker.ParallelFloors = value);
-        var choices = SwitchOption("局外优先", "先计算有局外选择的短楼层。你点击的节点仍会优先计算。",
-            _worker.ChoicesFirst, value => _worker.ChoicesFirst = value);
-        var recordCombat = SwitchOption("录制战斗动作", "记录每场战斗内真实执行的出牌、药水与选牌动作，用于模型重打与逐回合分歧分析。",
-            _combatActions?.Enabled ?? false, value => { if (_combatActions is not null) _combatActions.Enabled = value; });
-        var auto = SwitchOption("打开复盘时自动 AI 托管", "逐场从第 1 回合开始，优先读取已有结果。关闭报告后停止。", _autoEnabled, SetAuto);
-        var diff = SwitchOption("自动分析 AI 分歧", "打开战斗后，等整局分析和 AI 托管完成，再逐回合对比本场打法。", _autoDiff, SetAutoDiff);
-        TrapFocus(close, parallel, choices, recordCombat, auto, diff);
+        var battles = SwitchOption("战斗复盘加速", "同时分析两场战斗。电脑负载过高时，自动改为逐场分析。",
+            _combatPanel.Parallel, SetBattleParallel);
+        body.AddChild(Label("两项加速可同时开启，会增加 CPU 和内存占用。", 15, Muted, wrap: true));
+        var automatic = SwitchOption("自动检查更新", "在主菜单每天检查一次 GitHub 正式版。",
+            _updates.Automatic, SetAutomaticUpdates);
+        var doctor = Button("安装自检");
+        doctor.TooltipText = "打开独立自检程序，检查完成后可复制诊断图片。";
+        doctor.Pressed += OpenDiagnostics;
+        body.AddChild(doctor);
+        TrapFocus(close, parallel, battles, automatic, doctor);
+    }
+
+    private void OpenDiagnostics()
+    {
+        try
+        {
+            var folder = Path.GetDirectoryName(typeof(Entry).Assembly.Location)!;
+            var file = Path.Combine(folder, "SpireReviewDoctor.exe");
+            using var process = Process.Start(new ProcessStartInfo(file, "--from game")
+                { WorkingDirectory = folder, UseShellExecute = false });
+        }
+        catch (Exception)
+        {
+            _activeDialog?.Hide();
+            _mainStatus.Text = "自检启动失败，请双击安装包中的「尖塔复盘自检.exe」。";
+        }
     }
 
     private void BuildHelp(Button opener)
@@ -824,9 +913,15 @@ internal sealed partial class ReviewView : IDisposable
             question.AddThemeFontSizeOverride("font_size", 17);
             body.AddChild(question);
             var answer = Vertical(body, 10);
-            var text = Label("A：" + item.Answer, 17, Ink, wrap: true);
-            text.AddThemeConstantOverride("line_spacing", 3);
-            answer.AddChild(text);
+            void AddParagraph(string content, int size, Color color)
+            {
+                var text = Label(content, size, color, wrap: true);
+                text.AddThemeConstantOverride("line_spacing", 3);
+                answer.AddChild(text);
+            }
+            AddParagraph("A：" + item.Answer, 17, Ink);
+            if (item.Note != null) AddParagraph(item.Note, 15, Muted);
+            if (item.AfterNote != null) AddParagraph(item.AfterNote, 17, Ink);
             if (item.Example == ReviewHelp.Illustration.AiWeight) AddWeightExample(answer);
             if (item.Example == ReviewHelp.Illustration.ChoiceLoss) AddChoiceLossExample(answer);
             if (item.Example == ReviewHelp.Illustration.Legend) AddComparisonLegend(answer);
@@ -935,13 +1030,17 @@ internal sealed partial class ReviewView : IDisposable
         _open.Visible = canOpen && !_overlay.Visible;
         if (PracticeBranch.IsFastForwarding)
             return;
+        TickUpdates();
         if (!canOpen)
             _overlay.Hide();
         var f4 = Input.IsPhysicalKeyPressed(Key.F4);
         var escape = Input.IsPhysicalKeyPressed(Key.Escape);
         if (canOpen && f4 && !_previousF4)
+        {
+            ReviewDiagnostics.Mark("f4");
             Toggle();
-        if (_overlay.Visible && escape && !_previousEscape)
+        }
+        if (_overlay.Visible && escape && !_previousEscape && !RunMenuOpen)
         {
             if (_activeDialog is not null) _activeDialog.Hide();
             else if (InLab && _pile != null) CloseInventory();
@@ -949,12 +1048,15 @@ internal sealed partial class ReviewView : IDisposable
         }
         _previousF4 = f4;
         _previousEscape = escape;
+        if (_overlay.Visible && ActiveProfileNumber != _profile.Number)
+            SyncRunProfile();
         CompletePending();
         _combatPanel.Tick();
         var returning = ReturnFromPractice();
         _practiceBar.Tick();
         TickReplayQueue(pauseOnReturn: returning);
         TickLab();
+        TickRating();
         if (_listTask is not null)
             _mainStatus.Text = _worker.Progress;
         if (_analysisRun is { } active)
@@ -974,6 +1076,8 @@ internal sealed partial class ReviewView : IDisposable
             return;
         }
         _overlay.Show();
+        ReviewDiagnostics.Mark("menu");
+        SyncRunProfile();
         Refresh();
     }
 
@@ -982,11 +1086,55 @@ internal sealed partial class ReviewView : IDisposable
         if (_listTask is not null || _reportTask is not null)
             return;
         _listTask = _worker.GetRuns();
+        if (_index.Runs.Count == 0)
+        {
+            _emptyRuns.Text = "正在读取已结束的对局…";
+            _runCount.Text = "读取中";
+        }
         UpdateActions();
     }
 
-    private RunChoice? SelectedRun => _selectedRun >= 0 && _selectedRun < _index.Runs.Count
-        ? _index.Runs[_selectedRun] : null;
+    private RunChoice? SelectedRun => _selectedRun >= 0 && _selectedRun < _visibleRuns.Count
+        ? _visibleRuns[_selectedRun] : null;
+    private bool SelectedRunOnPage => _selectedRun >= _pageStart && _selectedRun < _pageStart + _pageSize;
+
+    // A choice-only task cannot fill in missing combat recommendations.
+    private string? RecommendationProgress()
+    {
+        if (_reviewedRun is not { } path) return null;
+        if (_pendingAnalysis?.Path == path) return "等待计算…";
+        if (!_deepAnalysis && _analysisRun?.Path == path && _reportTask is { IsCompleted: false })
+            return _pendingAnalysis is null ? "正在计算推荐…" : "正在停止…";
+        return _analysisIssues.GetValueOrDefault(path);
+    }
+
+    private void ApplyRunFilters()
+    {
+        _visibleRuns = _filters.Match(_index.Runs, _profile);
+        _selectedRun = _visibleRuns.FindIndex(r => r.Path == _reviewedRun);
+        if (_selectedRun < 0)
+        {
+            // A filter is not a request to open or analyze the first match. Detach
+            // a hidden read, leaving any explicitly started analysis running.
+            if (_reviewedRun is not null)
+            {
+                _readTask = null;
+                _readRun = null;
+                _reviewedRun = null;
+                _report = null;
+                _headline.Text = "选择一局开始复盘";
+                _mainStatus.TooltipText = "";
+                _notes.Visible = false;
+                Switch(_tab);
+            }
+            _selectedRun = _visibleRuns.Count == 0 ? -1 : 0;
+        }
+        ShowFilteredRuns();
+        if (_reviewedRun is null)
+            _mainStatus.Text = _visibleRuns.Count == 0 ? _emptyRuns.Text : "点击左侧的一局打开复盘。";
+        else if (SelectedRun is { UnsupportedReason.Length: > 0 } unavailable)
+            _mainStatus.Text = unavailable.UnsupportedReason;
+    }
 
     private void Browse()
     {
@@ -1003,7 +1151,7 @@ internal sealed partial class ReviewView : IDisposable
         _mainStatus.TooltipText = "";
         _notes.Text = "";
         _notes.Visible = false;
-        Switch(_tab == Tab.Battles ? Tab.Battles : Tab.Curve);
+        Switch(_tab);
         if (!string.IsNullOrEmpty(run.UnsupportedReason))
         {
             _mainStatus.Text = run.UnsupportedReason;
@@ -1018,14 +1166,15 @@ internal sealed partial class ReviewView : IDisposable
         {
             _readRun = run;
             _readMayAnalyze = _reportTask is null && !_analysisBlocked;
-            _readTask = ReviewWorker.ReadSaved(run.Path, _index.CacheFormat, run.ReplayAvailable ? _index.ReplayRevision : 0);
+            _readTask = ReviewWorker.ReadSaved(run.Path, run.SavedFormat,
+                !run.Legacy && run.ReplayAvailable ? _index.ReplayRevision : 0, run.SavedBucket);
         }
         UpdateActions();
     }
 
     private void Analyze(bool refresh = false)
     {
-        if (SelectedRun is not { } run || _listTask is not null || _pendingAnalysis is not null)
+        if (!SelectedRunOnPage || SelectedRun is not { } run || _listTask is not null || _pendingAnalysis is not null)
             return;
         if (!string.IsNullOrEmpty(run.UnsupportedReason))
         {
@@ -1050,6 +1199,8 @@ internal sealed partial class ReviewView : IDisposable
         {
             _pendingAnalysis = run;
             _pendingRefresh = refresh;
+            if (_report is null) _mainStatus.Text = "等待计算…";
+            _dirty = true;
             _worker.CancelAnalysis();
         }
         else
@@ -1060,8 +1211,10 @@ internal sealed partial class ReviewView : IDisposable
     private void StartAnalysis(RunChoice run, bool refresh)
     {
         _analysisRun = run;
+        _analysisIssues.Remove(run.Path);
         _analysisPreview = _saved.GetValueOrDefault(run.Path);
         _reportTask = _worker.Analyze(run.Path, refresh);
+        if (_reviewedRun == run.Path) _dirty = true;
         if (_reviewedRun == run.Path && _report is null)
             _mainStatus.Text = "正在分析这局…";
         UpdateActions();
@@ -1081,25 +1234,24 @@ internal sealed partial class ReviewView : IDisposable
             try
             {
                 _index = list.GetAwaiter().GetResult();
-                _runs.Clear();
-                foreach (var run in _index.Runs)
-                    _runs.AddItem(run.Date + "  " + run.Title + " · " + run.Result +
-                        (run.Captured ? "  · 已录制" : ""));
-                _selectedRun = _index.Runs.FindIndex(run => run.Path == _reviewedRun);
-                if (_selectedRun < 0)
-                    _selectedRun = _index.Runs.Count > 0 ? 0 : -1;
-                if (_selectedRun >= 0)
-                    _runs.Select(_selectedRun);
+                LoadRunChoices();
+                ApplyRunFilters();
                 var recording = _index.Recording ? "静默录制已开启。" : "静默录制未开启。";
-                _captureStatus.Text = recording + "\n" + (_checkpoints?.Status ?? "房间存档录制启动失败。");
-                if (_selectedRun < 0)
-                    _mainStatus.Text = "没有找到已结束的对局。";
-                else if (_report is not null)
+                string journal = RunJournal.Error is not null ? "主线录制异常" : "主线录制已开启";
+                _captureStatus.Text = journal + " · " + recording + "\n" + (_checkpoints?.Status ?? "房间存档录制启动失败。");
+                _captureStatus.TooltipText = RunJournal.Error ?? "记录游戏确认的操作和实际读档位置，保留核对局面所需的独立副本。";
+                if (_report is not null)
                     Display(_report, preserveSelection: true);
-                else
-                    _mainStatus.Text = "选择一局开始复盘。";
             }
-            catch (Exception error) { ShowError(error); }
+            catch (Exception error)
+            {
+                if (_index.Runs.Count == 0)
+                {
+                    _runCount.Text = "";
+                    _emptyRuns.Text = "无法读取对局，请点击上方「安装自检」。";
+                }
+                ShowError(error);
+            }
             UpdateActions();
         }
         if (_readTask is { IsCompleted: true } read)
@@ -1135,9 +1287,12 @@ internal sealed partial class ReviewView : IDisposable
             var finished = _analysisRun!;
             var next = _pendingAnalysis;
             var refresh = _pendingRefresh;
+            var deep = _deepAnalysis;
+            _deepAnalysis = false;
             _reportTask = null;
             _analysisRun = null;
             _pendingAnalysis = null;
+            if (_reviewedRun == finished.Path || (next is not null && _reviewedRun == next.Path)) _dirty = true;
             _backgroundStatus.Visible = false;
             var cleanExit = false;
             try
@@ -1151,11 +1306,18 @@ internal sealed partial class ReviewView : IDisposable
             catch (OperationCanceledException)
             {
                 cleanExit = true;
+                if (!deep) _analysisIssues[finished.Path] = "分析已停止";
                 if (_reviewedRun == finished.Path)
                     _mainStatus.Text = "分析已停止。";
             }
             catch (Exception error)
             {
+                _diagnose.Visible = true;
+                if (!deep) _analysisIssues[finished.Path] = "计算失败，请重试";
+                if (_report is null && _reviewedRun == finished.Path)
+                    _mainStatus.Text = "计算失败，可点击上方「安装自检」。";
+                if (next is not null && _reviewedRun == next.Path && _report is null)
+                    _mainStatus.Text = "这局还没有分析结果。";
                 _analysisBlocked = next is not null;
                 _backgroundStatus.Visible = true;
                 _backgroundStatus.Text = $"{finished.Date} {finished.Title} 分析失败：{error.Message}" +
@@ -1171,6 +1333,7 @@ internal sealed partial class ReviewView : IDisposable
 
     private void ShowError(Exception error)
     {
+        _diagnose.Visible = true;
         _mainStatus.Text = "打开失败：" + error.Message;
         GD.PushWarning("[SpireReview] " + error.Message);
     }
@@ -1179,7 +1342,8 @@ internal sealed partial class ReviewView : IDisposable
     {
         var selected = SelectedRun;
         var reading = _readTask is not null;
-        var waiting = _listTask is not null || selected is null || _pendingAnalysis is not null;
+        var waiting = !SelectedRunOnPage || _listTask is not null || selected is null || _pendingAnalysis is not null ||
+            !string.IsNullOrEmpty(selected.UnsupportedReason);
         var active = _reportTask is not null && selected?.Path == _analysisRun?.Path;
         var showing = _report is not null && selected?.Path == _reviewedRun;
         _refresh.Disabled = _listTask is not null || _reportTask is not null;
@@ -1195,13 +1359,25 @@ internal sealed partial class ReviewView : IDisposable
         _report = report;
         _queueDirty = true;
         _headline.Text = report.Title + "  ·  " + report.Result;
-        _mainStatus.Text = report.Date + "    " + report.Version + "    " + report.Decisions.Count + " 条决策记录";
+        var profile = _reviewedRun is null ? "" : "    " + _profile.Label(_reviewedRun);
+        _mainStatus.Text = report.Date + profile + "    " + report.Version + "    " + report.Decisions.Count + " 条决策记录";
         if (DateTimeOffset.TryParse(report.SavedAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out var savedAt))
         {
             var stamp = savedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
             _mainStatus.Text += report.FromCache ? $"    本地结果 · {stamp}" : $"    已保存 · {stamp}";
         }
         _mainStatus.TooltipText = report.Model.Count > 0 ? "模型  " + string.Join("、", report.Model) : "";
+        if (report.Legacy)
+        {
+            _mainStatus.Text += report.Original ? "    旧版原报告" : "    旧版录制 · 0.14.3";
+            _mainStatus.TooltipText += "\n重新分析使用 0.14.3，保留原报告。旧局缺少的战斗操作或画面无法补录。";
+        }
+        if (report.Journal is { } log)
+        {
+            _mainStatus.TooltipText += $"\n主线局外操作 {log.Committed} 次，已定位 {log.Matched} 次，未核实 {log.Unverified} 次"
+                + $"\n已恢复 {log.Recovered} 个画面，其中重放还原 {log.Replayed} 个。读档后排除 {log.Discarded} 次局外操作"
+                + $"\n可核对备选的选择 {log.Valued}/{log.Choices}，操作记录与 Advisor 分歧 {log.Conflicts} 次";
+        }
         if (report.CombatActions > 0)
             _mainStatus.TooltipText += $"\n战斗操作 {report.CombatActions} 手，已估值 {report.CombatActions - report.UnvaluedActions} 手";
         _notes.Text = string.Join("  ", report.Warnings.Distinct().Take(2));
@@ -1209,12 +1385,17 @@ internal sealed partial class ReviewView : IDisposable
         _notes.Visible = _notes.Text.Length > 0;
         if (!preserveSelection)
             _sort.Select(0);
-        Switch(preserveSelection || InLab ? _tab : Tab.Curve, preserveSelection ? _positionId : null,
+        Switch(_tab, preserveSelection ? _positionId : null,
             preserveListScroll: preserveSelection);
     }
 
     private void Switch(Tab tab, string? selection = null, bool preserveListScroll = false)
     {
+        if (_tab != tab) _reportArea.ScrollVertical = 0;
+        if (_tab == Tab.Curve && tab == Tab.Rating && _run == _reviewedRun)
+            selection ??= _positionId;
+        if (_tab == Tab.Rating && tab == Tab.Curve && _run == _reviewedRun)
+            selection ??= _positionId;
         SwitchLab(tab, ref selection);
         var scroll = preserveListScroll ? CaptureListScroll() : default;
         if (!preserveListScroll)
@@ -1227,12 +1408,20 @@ internal sealed partial class ReviewView : IDisposable
         _targets.Clear();
         _scopeMenu.Visible = tab == Tab.Curve;
         _sort.Visible = tab == Tab.Curve;
+        _ratingView.Visible = tab == Tab.Rating && _report != null;
         _points = Array.Empty<Position>();
         _pointIndex = -1;
         UpdatePointButtons();
         ClearComparison();
         _details.Text = "点曲线或左侧一条记录查看。";
         if (InLab) { RenderLab(); return; }
+        if (tab == Tab.Rating)
+        {
+            _practiceBar.Hide();
+            _dirty = true;
+            RenderRating();
+            return;
+        }
         _itemsHeader.Text = "楼层操作";
         if (_report is not { } report)
         {
@@ -1439,7 +1628,10 @@ internal sealed partial class ReviewView : IDisposable
         bool isCombatPoint = pos.ReviewKind == "fight" || (string.IsNullOrEmpty(pos.ReviewKind) && pos.Combat);
         _viewBattle.Visible = isCombatPoint && pos.Floor > 0 && _report is { } report
             && Battles(report).Any(fight => fight.Floor == pos.Floor);
-        _practiceBar.ShowForPoint(_reviewedRun, pos, isCombatPoint, isCombatStepTab: false);
+        if (isCombatPoint && MissingLegacyCombat(pos.Floor))
+            _practiceBar.Hide();
+        else
+            _practiceBar.ShowForPoint(_reviewedRun, pos, isCombatPoint, isCombatStepTab: false);
         _chart.QueueRedraw();
     }
 
@@ -1457,14 +1649,15 @@ internal sealed partial class ReviewView : IDisposable
         }
     }
 
-    private void StartDeepAnalysis(Position point)
+    private void StartDeepAnalysis(string source)
     {
         if (SelectedRun is not { } run || run.Path != _reviewedRun || _reportTask != null ||
             _readTask != null || _analysisBlocked || _report is null || _report.SavedAt.Length == 0)
             return;
         _analysisRun = run;
         _analysisPreview = _report;
-        _reportTask = _worker.Analyze(run.Path, false, point.ReviewSource);
+        _reportTask = _worker.Analyze(run.Path, false, source);
+        _deepAnalysis = true;
         UpdateActions();
     }
 
@@ -1639,7 +1832,9 @@ internal sealed partial class ReviewView : IDisposable
         {
             var deep = Button("分析全部选牌");
             deep.TooltipText = "初版完成后，逐一评估这个节点下所有可选的单张卡牌。";
-            deep.Disabled = _report?.SavedAt.Length is not > 0;
+            deep.Disabled = _report?.SavedAt.Length is not > 0 || _report.Original;
+            if (_report?.Original == true)
+                deep.TooltipText = "请先用 0.14.3 重新分析本局，再分析全部选牌。";
             deep.Pressed += () =>
             {
                 if (_reportTask != null)
@@ -1647,7 +1842,7 @@ internal sealed partial class ReviewView : IDisposable
                     _mainStatus.Text = "请等待当前分析完成，再点击「分析全部选牌」。";
                     return;
                 }
-                StartDeepAnalysis(original);
+                StartDeepAnalysis(original.ReviewSource);
             };
             bar.AddChild(deep);
         }
@@ -2021,6 +2216,8 @@ internal sealed partial class ReviewView : IDisposable
     public void Dispose()
     {
         _tree.Root.SizeChanged-=OnOverviewResize;
+        _updateCancellation?.Cancel();
+        _updateCancellation?.Dispose();
         _scanCancel?.Cancel();
         _combatPanel.Dispose();
         _worker.Dispose();
@@ -2029,6 +2226,7 @@ internal sealed partial class ReviewView : IDisposable
 
 internal sealed class RunIndex
 {
+    public Dictionary<string, string> Characters { get; set; } = new();
     [JsonPropertyName("cache_format")] public int CacheFormat { get; set; }
     [JsonPropertyName("replay_revision")] public int ReplayRevision { get; set; }
     public bool Recording { get; set; }
@@ -2037,6 +2235,12 @@ internal sealed class RunIndex
 
 internal sealed class RunChoice
 {
+    public string Character { get; set; } = "";
+    public string Outcome { get; set; } = "";
+    [JsonPropertyName("analysis_engine")] public string AnalysisEngine { get; set; } = "";
+    [JsonPropertyName("saved_bucket")] public string SavedBucket { get; set; } = "";
+    [JsonPropertyName("saved_format")] public int SavedFormat { get; set; }
+    public bool Legacy => AnalysisEngine == "0.14.3";
     [JsonPropertyName("replay_available")] public bool ReplayAvailable { get; set; }
     public string Path { get; set; } = "";
     public string Title { get; set; } = "";
@@ -2046,8 +2250,25 @@ internal sealed class RunChoice
     [JsonPropertyName("unsupported_reason")] public string UnsupportedReason { get; set; } = "";
 }
 
+internal sealed class JournalSummary
+{
+    public int Committed { get; set; }
+    public int Matched { get; set; }
+    public int Unverified { get; set; }
+    public int Replayed { get; set; }
+    public int Recovered { get; set; }
+    public int Discarded { get; set; }
+    public int Conflicts { get; set; }
+    public int Choices { get; set; }
+    public int Valued { get; set; }
+}
+
 internal sealed class Report
 {
+    [JsonPropertyName("analysis_engine")] public string AnalysisEngine { get; set; } = "";
+    public bool Original => CacheFormat is 12 or 13 or 17;
+    public bool Legacy => Original || CacheFormat == 22 || AnalysisEngine == "0.14.3";
+    [JsonPropertyName("journal")] public JournalSummary? Journal { get; set; }
     [JsonPropertyName("cache_format")] public int CacheFormat { get; set; }
     [JsonPropertyName("room_replay_revision")] public int ReplayRevision { get; set; }
     public string Title { get; set; } = "";
@@ -2166,6 +2387,9 @@ internal sealed class Position
     public string Session { get; set; } = "";
     public int? Serial { get; set; }
     [JsonPropertyName("decision_verb")] public string? Verb { get; set; }
+    [JsonPropertyName("choice_status")] public string? ChoiceStatus { get; set; }
+    [JsonPropertyName("choice_result")] public string? ChoiceResult { get; set; }
+    [JsonPropertyName("room_reloaded")] public bool RoomReloaded { get; set; }
     public string Continuity { get; set; } = "";
     public string Model { get; set; } = "";
     public string Chosen { get; set; } = "";
@@ -2187,6 +2411,10 @@ internal sealed class Position
     [JsonPropertyName("choice_before_pwin")] public double? ChoiceBeforePwin { get; set; }
     [JsonPropertyName("action_after_pwin")] public double? ActionAfterPwin { get; set; }
     [JsonPropertyName("action_after_hp")] public double? ActionAfterHp { get; set; }
+    [JsonPropertyName("screen_kind")] public string? ScreenKind { get; set; }
+    [JsonPropertyName("ancient")] public bool? Ancient { get; set; }
+    [JsonPropertyName("route_options")] public List<Choice>? RouteOptions { get; set; }
+    [JsonPropertyName("card_options")] public List<Choice>? CardOptions { get; set; }
     public List<Choice> Top { get; set; } = new();
     [JsonPropertyName("choice_results")] public List<Choice> ChoiceResults { get; set; } = new();
     public HandContext? Context { get; set; }
@@ -2279,6 +2507,7 @@ internal sealed class Choice
     public int? Action { get; set; }
     public string Label { get; set; } = "";
     public double? Prob { get; set; }
+    [JsonPropertyName("copy_probs")] public List<double?>? CopyProbs { get; set; }
     public double? Win { get; set; }
     public bool Played { get; set; }
     public bool Ai { get; set; }

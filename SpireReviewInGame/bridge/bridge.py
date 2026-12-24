@@ -2,16 +2,75 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+from contextlib import closing
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from time import monotonic, sleep
+
+import recording_source as recordings
+
+
+def parse_command():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("task", choices=(
+        "list", "analyze", "combat-takeover", "combat-diff",
+        "practice-spec", "practice-advisor-rebuild", "practice-advisor-reset", "verify-run",
+    ))
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--run", type=Path)
+    parser.add_argument("--floor", type=int, default=0)
+    parser.add_argument("--from-turn", type=int, default=1)
+    parser.add_argument("--max-turns", type=int, default=0)
+    parser.add_argument("--kind", choices=("room", "combat"), default="room")
+    parser.add_argument("--post-room", action="store_true")
+    parser.add_argument("--open-shop", action="store_true")
+    parser.add_argument("--step", type=int, default=0)
+    parser.add_argument("--target-seq", type=int, default=0)
+    parser.add_argument("--attempt-id", default="")
+    parser.add_argument("--advisor-session", default="")
+    parser.add_argument("--advisor-serial", type=int, default=0)
+    parser.add_argument("--review-source", default="")
+    parser.add_argument("--review-category", default="")
+    parser.add_argument("--label", default="")
+    parser.add_argument("--advisor-host", default="127.0.0.1")
+    parser.add_argument("--advisor-port", type=int, default=47800)
+    parser.add_argument("--practice-game", default="")
+    parser.add_argument("--live-episode", type=int, default=-1)
+    parser.add_argument("--character", default="")
+    parser.add_argument("--zero-prefix", action="store_true")
+    parser.add_argument("--practice-history", action="store_true")
+    parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--progressive", action="store_true")
+    parser.add_argument("--preview", type=Path)
+    parser.add_argument("--priority", type=Path)
+    parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--deep", help="Enumerate single-card targets of a review source, or * for the whole run")
+    parser.add_argument("--desktop-replay", action="store_true")
+    parser.add_argument("--cancel", type=Path)
+    return parser, parser.parse_args()
+
+
+# Each bridge command has its own Python process. Choose the search path before
+# importing either generation's same-named modules. Spawned floor workers inherit it.
+if __name__ == "__main__":
+    parser, command = parse_command()
+    command.source = None
+    if command.run and command.task not in ("list", "practice-advisor-reset"):
+        command.source = recordings.select(command.run)
+        if command.source.engine == recordings.LEGACY:
+            sys.path.insert(0, str(recordings.frozen_path()))
+
 
 import combat_actions
 import combat_diff
 import combat_replay
+import post_combat
 import practice_spec
 import practice_advisor
 import review
@@ -20,26 +79,46 @@ import saved_reports
 
 
 def run_list():
+    index = recordings.Index(review.OUTPUT)
     runs = []
+    characters = dict(review.CHARACTERS)
     for path in review.list_runs():
         try:
             record = review.read_json(path)
-            stats = (record.get("players") or [{}])[0]
-            role = review.char_key(stats.get("character"))
-            captured = bool(review.find_sessions(record, path, review.ADVISOR / "frames"))
+            if not isinstance(record, dict) or not isinstance(record.get("win"), bool):
+                continue
+            players = record.get("players") or [{}]
+            if not isinstance(players, list) or not isinstance(players[0], dict):
+                continue
+            stats = players[0]
+            raw = stats.get("character")
+            role = review.char_key(raw)
+            if role and role not in review.CHARACTERS:
+                # Preserve mod IDs for filtering, shortening repeated prefixes only for display.
+                role = str(raw).rsplit(".", 1)[-1]
+                prefix, _, suffix = role.partition("-")
+                characters[role] = review.asset_name(suffix if prefix == suffix else role)
+            source = index.identify(path, record)
+            captured = bool(source.engine)
             unsupported = combat_actions.unsupported_run_reason(record)
+            outcome = "abandoned" if record.get("was_abandoned") else "won" if record.get("win") else "lost"
             runs.append({
                 "path": str(path),
                 "date": datetime.fromtimestamp(path.stat().st_mtime).strftime("%m-%d %H:%M"),
-                "title": f"{review.CHARACTERS.get(role, role or '未知角色')}  A{record.get('ascension', '—')}",
-                "result": "弃局" if record.get("was_abandoned") else "通关" if record.get("win") else "未通关",
+                "character": role,
+                "title": f"{characters.get(role, '未知角色')}  A{record.get('ascension', '—')}",
+                "outcome": outcome,
+                "result": {"abandoned": "弃局", "won": "通关", "lost": "未通关"}[outcome],
                 "captured": captured,
-                "replay_available": room_replay.available(record) and not unsupported,
-                "unsupported_reason": unsupported,
+                "analysis_engine": source.engine,
+                "saved_bucket": source.bucket,
+                "saved_format": source.format,
+                "replay_available": captured and room_replay.available(record) and not unsupported,
+                "unsupported_reason": unsupported or ("" if captured else recordings.UNKNOWN),
             })
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, RecursionError):
             continue
-    return {"runs": runs, "recording": review.review_ready(review.search_game()),
+    return {"runs": runs, "characters": characters, "recording": review.review_ready(review.search_game()),
             "cache_format": saved_reports.FORMAT, "replay_revision": room_replay.REVISION}
 
 
@@ -56,14 +135,37 @@ def analyze_run(args, progress):
         unsupported = combat_actions.unsupported_run_reason(review.read_json(args.run))
         if unsupported:
             raise RuntimeError(unsupported)
-    destination = saved_reports.path_for(args.run)
-    previous = saved_reports.load(destination)
-    needs_replay = previous is not None and args.progressive and previous.get("room_replay_revision") != room_replay.REVISION \
-        and room_replay.available(review.read_json(args.run))
+    source = getattr(args, "source", None)
+    engine = source.engine if source else recordings.CURRENT
+    legacy = engine == recordings.LEGACY
+
+    def output_path():
+        path = saved_reports.path_for(args.run)
+        return path.parent.parent / recordings.BUCKET[engine] / path.name if source else path
+
+    destination = output_path()
+    previous = source.saved if source else saved_reports.load(destination)
+    if previous:
+        previous = dict(previous, from_cache=True)
+    old_weights = not legacy and previous is not None and previous.get("cache_format") == 23
+    needs_replay = (not legacy and previous is not None and args.progressive
+                    and (old_weights or previous.get("room_replay_revision") != room_replay.REVISION)
+                    and room_replay.available(review.read_json(args.run)))
     deep = getattr(args, "deep", None)
+    if deep and old_weights:
+        raise RuntimeError("请先重新分析本局，取得单张手牌的推荐权重，再分析全部选牌。")
     if previous is not None and not args.refresh and not needs_replay and not deep:
         progress("已读取本地分析…")
         return previous
+
+    if legacy:
+        progress("旧版录制 · 使用 0.14.3 分析…")
+        folders = review.find_sessions(review.read_json(args.run), args.run, review.ADVISOR / "frames")
+        expected = set(previous.get("sessions") or ()) if previous else set()
+        if not folders or expected.difference(folder.name for folder in folders):
+            raise RuntimeError("本局缺少旧版 Advisor 录制画面，无法重新分析。已有报告保持不变。")
+        if deep and source.format != 22:
+            raise RuntimeError("请先用 0.14.3 重新分析本局，再分析全部选牌。")
 
     if args.progressive:
         progress("正在打开录制文件…")
@@ -86,6 +188,8 @@ def analyze_run(args, progress):
             return focus
 
         def emit(report):
+            if report is not previous:
+                report = dict(report, analysis_engine=engine)
             for attempt in range(4):
                 try:
                     review.write_json(args.preview, report, compact=True)
@@ -97,7 +201,11 @@ def analyze_run(args, progress):
 
         if previous is not None:
             emit(previous)
-        if deep:
+        if deep == "*":
+            from target_review import expand
+            data = expand(args.run, review.search_game(), previous, deep, progress, check_cancelled,
+                          legacy=legacy, desktop=getattr(args, "desktop_replay", False))
+        elif deep:
             from progressive import deepen
             data = deepen(args.run, review.search_game(), previous, deep, progress, check_cancelled,
                           desktop=getattr(args, "desktop_replay", False))
@@ -106,24 +214,28 @@ def analyze_run(args, progress):
             data = analyze(args.run, review.search_game(), emit if previous is None else lambda _: None,
                            priority, progress, desktop=getattr(args, "desktop_replay", False),
                            check_cancelled=check_cancelled)
+    elif legacy:
+        from progressive import analyze
+        data = analyze(args.run, review.search_game(), lambda _: None, lambda: (0, ""), progress,
+                       check_cancelled=check_cancelled)
     else:
         data = review.build_report(args.run, mod=review.search_game(), progress=progress)
 
     check_cancelled()
+    data["analysis_engine"] = engine
     if not saved_reports.has_model_estimates(data):
         if previous is not None:
             raise RuntimeError("本次未取得新的模型估值，已保留原分析。")
         return data
     if data.get("replay_failure") and previous is not None:
-        return data
+        raise RuntimeError("房间重放失败，已保留原分析。")
     if previous is not None:
         # A temporary replay failure must not overwrite a more complete saved timeline.
         verified = {row["id"] for row in previous["decisions"] if row.get("reconstructed")}
         if verified.difference(row["id"] for row in data["decisions"] if row.get("reconstructed")):
-            data["warnings"].insert(0, "本次未能验证全部补算步骤，已保留先前保存的报告。")
-            return data
+            raise RuntimeError("本次未能验证全部补算步骤，已保留先前保存的报告。")
     try:
-        if saved_reports.path_for(args.run) == destination:
+        if output_path() == destination:
             return saved_reports.save(destination, data)
         data["warnings"].insert(0, "分析时对局文件发生变化，本次结果未保存。")
     except OSError:
@@ -182,22 +294,37 @@ def _resolve_combat_engine(mod_dir: Path, engine_dir=None):
     return dotnet, host_dll, game_dir, vocab_dir
 
 
-def _load_combat_context(run_path: Path, floor: int):
+def _load_combat_recording(run_path: Path):
+    import run_journal
     run = review.read_json(run_path)
     unsupported = combat_actions.unsupported_run_reason(run)
     if unsupported:
         raise RuntimeError(unsupported)
+    journal = run_journal.load(review.OUTPUT, run)
     archive = room_replay.archive_for(run)
     if archive is None:
         raise RuntimeError("本局缺少房间存档记录，无法进行战斗模型接管。")
-    by_floor = combat_actions.load(review.OUTPUT / "combat-actions.jsonl", run)
+    by_floor = journal.filter_combat(combat_actions.load(review.OUTPUT / "combat-actions.jsonl", run))
+    return run, journal, archive, by_floor
+
+
+def _load_combat_context(run_path: Path, floor: int, *, recording=None):
+    run, journal, archive, by_floor = recording or _load_combat_recording(run_path)
     attempt = combat_actions.final_attempt(by_floor.get(floor) or [])
     if attempt is None:
-        raise RuntimeError(f"第 {floor} 层缺少战斗动作录制（需使用新版本录制后方可接管）。")
-    candidates = combat_replay.find_combat_checkpoint(archive, attempt["act"], floor)
+        raise RuntimeError(f"第 {floor} 层缺少主线战斗操作，当前版本无法复盘该场战斗。")
+    if (not attempt["end"] or type(attempt["end"].get("won")) is not bool
+            or any(a.get("seq") != i or a.get("floor") != floor
+                   for i, a in enumerate(attempt["actions"], 1))):
+        raise RuntimeError(f"第 {floor} 层战斗结果或操作序号不完整，无法重放。")
+    candidates = combat_replay.find_combat_checkpoint(archive, attempt["act"], floor,
+                                                       journal=journal, attempt=attempt)
     if not candidates:
-        raise RuntimeError(f"第 {floor} 层缺少进房存档，无法重放战斗。")
-    attempt = combat_replay.prepare_queued_potions(attempt, review.ADVISOR / "frames")
+        raise RuntimeError(f"第 {floor} 层缺少主线中可核实的进房存档，无法重放战斗。")
+    root = review.ADVISOR / "frames"
+    entries = combat_replay.journal_entries(journal, root, floor)
+    attempt = dict(attempt, _frame_entries=entries, _frame_files=combat_replay.index_frames(entries))
+    attempt = combat_replay.prepare_queued_potions(attempt, root)
     return run, attempt, candidates[0]
 
 
@@ -223,7 +350,7 @@ def _extract_disabled_melted(save_path: Path, attempt: dict) -> list[dict]:
     STS2 serializes IsWax/IsMelted inside relic props.bools, but does not persist transient
     RelicStatus.Disabled. When a live Advisor .bin frame is available for this combat, match
     upstream room_replay.disabled_melted_slots() by reading only melted wax relics whose
-    STATUS is Disabled in the live frame; otherwise fall back to save props.bools.
+    STATUS is Disabled in the verified live frame.
     """
     try:
         save_data = review.read_json(save_path)
@@ -264,16 +391,15 @@ def _extract_disabled_melted(save_path: Path, attempt: dict) -> list[dict]:
         serial = int(act.get("serial") or 0)
         if not sess or serial <= 0:
             continue
-        sess_dir = frames_root / sess
-        if not sess_dir.is_dir():
-            continue
-        matches = list(sess_dir.glob(f"{serial:05d}-*.bin")) or list(sess_dir.glob(f"{serial:06d}*.bin"))
-        if not matches:
+        matches = combat_replay.frame_paths(frames_root, sess, serial, attempt.get("_frame_files"))
+        if len(matches) != 1:
             continue
         try:
             from spire.proto import parse_frame
-            from spire.schema import ItemZone, RelicCol, RelicFlag, Table
-            frame = parse_frame(matches[0].read_bytes())
+            from spire.schema import G, ItemZone, RelicCol, RelicFlag, Table
+            frame = parse_frame(matches[0].read_bytes(), verify_hashes=True)
+            if not frame.gvals[G.IN_COMBAT] or frame.gvals[G.TOTAL_FLOOR] != attempt["floor"]:
+                continue
             rt = frame.table(int(Table.RELICS))
             mask = int(RelicFlag.WAX) | int(RelicFlag.MELTED)
             # RelicStatus.Disabled == 4 in STS2 enum:RelicStatus (0=None,1=?,2=Normal,3=Active,4=Disabled)
@@ -455,203 +581,262 @@ def _localize_combat_turns(turns: list[dict], names: dict, turn_snaps: dict | No
         _localize_player_action_list(t.get("playerActions") or [], names, slot_labels)
 
 
-def run_combat_takeover_task(args, progress):
-    mod_dir = Path(__file__).resolve().parent.parent
-    run, attempt, save_path = _load_combat_context(args.run, args.floor)
-    from_turn = max(1, int(args.from_turn))
-    max_turns = max(0, int(args.max_turns))
-    dotnet, host_dll, game_dir, vocab_dir = _resolve_combat_engine(mod_dir)
-    ckpt, model_name, model_hash = _resolve_model_ckpt(run)
-    identity = combat_diff.build_cache_identity(
-        run_hash=combat_diff.file_sha256(args.run)[:16],
-        floor=args.floor,
-        checkpoint_hash=combat_diff.file_sha256(save_path)[:16],
-        action_prefix_hash=combat_diff.actions_sha256(attempt["actions"])[:16],
-        from_turn=from_turn,
-        max_turns=max_turns,
-        model_hash=model_hash,
-        mode="takeover",
-    )
-    if not args.refresh:
-        cached = combat_diff.load_cached(identity)
-        if cached is not None:
-            progress("已读取本地战斗接管缓存…")
-            out = dict(cached["result"])
-            out["fromCache"] = True
-            return out
+class BaselineError(RuntimeError):
+    """The host finished normally, but the player's recording did not match."""
 
-    progress("正在加载模型与战斗存档…")
-    engine = _load_advisor_engine(mod_dir, ckpt)
 
-    def check_cancelled():
-        marker = getattr(args, "cancel", None)
+class CombatSession:
+    """One run, serial requests. Only the model, host and verified player replays persist."""
+
+    # Serialized snapshots include all step frames. Bound growth even on long modded runs.
+    BASELINE_LIMIT = 64 * 1024 * 1024
+
+    def __init__(self, args, *, legacy=None):
+        self.args = args
+        self.legacy = legacy
+        self.api = legacy or sys.modules[__name__]
+        self.mod = Path(__file__).resolve().parent.parent
+        self.client = self.engine = self.resources = None
+        self.baselines = OrderedDict()
+        self.baseline_bytes = 0
+
+    def close(self):
+        client, self.client = self.client, None
+        self.engine = self.resources = None
+        self.baselines.clear()
+        self.baseline_bytes = 0
+        if client is not None:
+            client.close()
+
+    def check_cancelled(self):
+        marker = getattr(self.args, "cancel", None)
         if marker is not None and marker.exists():
             from progressive import AnalysisCancelled
             raise AnalysisCancelled()
 
-    event_choice_keys = _extract_event_choice_keys(run, args.floor)
-    disabled_melted = _extract_disabled_melted(save_path, attempt)
-    frames_root = review.ADVISOR / "frames"
-    client = _create_combat_client(args, dotnet, host_dll, game_dir, vocab_dir)
-    with client:
-        progress(f"正在校验第 {args.floor} 层玩家基线…")
-        baseline, base_ms = client.run_baseline(
-            save_path,
-            attempt["actions"],
-            event_choice_keys=event_choice_keys,
-            disabled_melted=disabled_melted,
-            capture_frames=True,
-        )
-        gate = combat_replay.verify_baseline(baseline, attempt=attempt, frames_root=frames_root, require_l3_match=True)
-        if not gate["ok"]:
-            raise RuntimeError(f"玩家基线校验失败：{gate['error']}")
-        initial_context = None
-        if from_turn > 1:
-            turn_contexts = combat_replay.build_turn_contexts(engine, baseline.get("stepFrames") or [])
-            initial_context = turn_contexts.get(from_turn)
-            if initial_context is None:
-                raise RuntimeError(f"缺少第 {from_turn} 回合推理上下文，无法执行中途接管。")
-        progress(f"正在由模型从第 {from_turn} 回合接管战斗…")
-        res, dt_ms = client.run_takeover(
-            save_path,
-            attempt["actions"],
-            engine,
-            from_turn=from_turn,
-            max_turns=max_turns,
-            event_choice_keys=event_choice_keys,
-            disabled_melted=disabled_melted,
-            initial_context=initial_context,
-            on_heartbeat=lambda hb: progress(f"模型接管中 · 第 {hb.get('turn', '?')} 回合 ({hb.get('step', 0)} 步)…"),
-            check_cancelled=check_cancelled,
-        )
-    if not res.get("ok"):
-        raise RuntimeError(f"模型战斗接管失败：{res.get('error') or '未知错误'}")
+    def _inputs(self):
+        self.check_cancelled()
+        recording = (self.legacy._load_combat_context(self.args.run, self.args.floor)
+                     if self.legacy else _load_combat_recording(self.args.run))
+        paths = self.api._resolve_combat_engine(self.mod)
+        ckpt, name, model_hash = self.api._resolve_model_ckpt(recording[0])
+        run_hash = combat_diff.file_sha256(self.args.run)
+        resources = (run_hash, ckpt, model_hash, paths, room_replay.REVISION)
+        if self.resources != resources:
+            self.close()
+            self.resources = resources
+        return recording, name
 
-    turns_out = res.get("turns") or []
-    _localize_combat_turns(turns_out, _load_game_names(), baseline.get("turnStartSnapshots"))
-    payload = {
-        "ok": True,
-        "mode": "takeover",
-        "floor": args.floor,
-        "fromTurn": from_turn,
-        "maxTurns": max_turns,
-        "model": model_name,
-        "fromCache": False,
-        "elapsedMs": round(dt_ms, 1),
-        "baselineMs": round(base_ms, 1),
-        "playerWon": bool(attempt.get("won")),
-        "playerFinalHp": (baseline.get("finalSnapshot") or {}).get("hp"),
-        "playerTurns": len(baseline.get("turnStartSnapshots") or {}),
-        "modelWon": bool(res.get("combatWon")),
-        "modelFinalHp": (res.get("finalSnapshot") or {}).get("hp"),
-        "modelTurns": len(turns_out),
-        "modelSteps": int(res.get("modelSteps") or 0),
-        "turns": turns_out,
-    }
-    combat_diff.save_cached(identity, payload, status="completed")
-    return payload
+    def _fight(self, recording, floor):
+        run, attempt, save = (recording if self.legacy else
+                              _load_combat_context(self.args.run, floor, recording=recording))
+        run_hash, _, model_hash, _, revision = self.resources
+        checkpoint = combat_diff.file_sha256(save)
+        actions = combat_diff.actions_sha256(attempt["actions"])
+        settlement = combat_diff.actions_sha256([attempt.get("begin") or {}, attempt.get("end") or {}])
+        common = dict(run_hash=run_hash[:16], floor=floor, checkpoint_hash=checkpoint[:16],
+                      action_prefix_hash=actions[:16], model_hash=model_hash, replay_revision=revision,
+                      settlement=settlement[:16])
+        return attempt, save, common, (floor, attempt["attempt"], checkpoint, actions)
+
+    @staticmethod
+    def _identity(common, start, limit=0):
+        fields = dict(common)
+        settlement = fields.pop("settlement")
+        identity = combat_diff.build_cache_identity(**fields, from_turn=start or 1,
+                                                   max_turns=limit if start else 1,
+                                                   mode="takeover" if start else "diff")
+        if start == 1 and not limit:
+            identity.update(postCombat=1, settlement=settlement)
+        return identity
+
+    @staticmethod
+    def _cached(identity):
+        entry = combat_diff.load_cached(identity)
+        result = entry.get("result") if entry else None
+        if (not isinstance(result, dict) or result.get("ok") is not True
+                or result.get("floor") != identity["floor"] or result.get("mode") != identity["mode"]
+                or not isinstance(result.get("turns"), list)):
+            return None
+        if identity["mode"] == "takeover":
+            if result.get("fromTurn") != identity["fromTurn"] or result.get("maxTurns") != identity["maxTurns"]:
+                return None
+            if "postCombat" in identity and not post_combat.reusable(result.get("postCombat")):
+                return None
+        elif (result.get("totalTurns") != len(result["turns"])
+              or not all(isinstance(t, dict) and t.get("ok") is True for t in result["turns"])):
+            return None
+        return dict(result, fromCache=True)
+
+    def cached_fights(self, floors):
+        """One pass over the run, journal, combat log and weights. Never simulate a cache miss."""
+        recording, _ = self._inputs()
+        hits = []
+        for floor in dict.fromkeys(floors):
+            self.check_cancelled()
+            try:
+                _, _, common, _ = self._fight(recording, floor)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                # A cache lookup cannot establish that this task would succeed or fail.
+                # Leave this floor queued for the regular path, which reports the exact error.
+                continue
+            for start in (1, 0):
+                result = self._cached(self._identity(common, start))
+                if result is not None:
+                    hits.append(result)
+        return hits
+
+    def _verified_baseline(self, fight_key, attempt, save, options, refresh):
+        key = (fight_key, json.dumps(options, sort_keys=True))
+        raw = self.baselines.pop(key, None)
+        if raw is not None:
+            self.baseline_bytes -= len(raw)
+        if raw is None or refresh:
+            baseline, ms = self.client.run_baseline(save, attempt["actions"], capture_frames=True, **options)
+            raw = None
+        else:
+            # Keep callers from mutating the saved copy. Recheck the original evidence on every use.
+            baseline, ms = json.loads(raw), 0.0
+        self.check_cancelled()
+        gate = combat_replay.verify_baseline(baseline, attempt=attempt,
+                                             frames_root=review.ADVISOR / "frames", require_l3_match=True)
+        if not gate["ok"]:
+            raise BaselineError(f"玩家基线校验失败：{gate['error']}")
+        if raw is None:
+            raw = json.dumps(baseline, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(raw) <= self.BASELINE_LIMIT:
+            while self.baseline_bytes + len(raw) > self.BASELINE_LIMIT:
+                self.baseline_bytes -= len(self.baselines.popitem(last=False)[1])
+            self.baselines[key] = raw
+            self.baseline_bytes += len(raw)
+        return baseline, ms
+
+    def analyze(self, floor, start, progress, *, limit=0, refresh=False):
+        recording, model_name = self._inputs()
+        attempt, save, common, fight_key = self._fight(recording, floor)
+        identity = self._identity(common, start, limit)
+        if not refresh:
+            cached = self._cached(identity)
+            if cached is not None:
+                progress("已读取本地战斗缓存…")
+                return cached
+
+        self.check_cancelled()
+        if self.engine is None:
+            progress("正在加载模型与战斗存档…")
+            self.engine = self.api._load_advisor_engine(self.mod, self.resources[1])
+        options = dict(event_choice_keys=self.api._extract_event_choice_keys(recording[0], floor),
+                       disabled_melted=self.api._extract_disabled_melted(save, attempt))
+        self.check_cancelled()
+        if self.client is None:
+            self.client = self.api._create_combat_client(self.args, *self.resources[3])
+        progress(f"正在校验第 {floor} 层玩家基线…")
+        baseline, ms = self._verified_baseline(fight_key, attempt, save, options, refresh)
+        self.check_cancelled()
+        if start == 0:
+            payload = combat_diff.compare_verified_turns(
+                save, attempt["actions"], self.client, self.engine, baseline, ms, **options,
+                on_turn_done=lambda tr, done, total: progress(f"逐回合对比 {done}/{total} · 第 {tr['turn']} 回合…"),
+                check_cancelled=self.check_cancelled,
+            )
+            if not payload.get("ok"):
+                raise RuntimeError(f"逐回合战斗对比失败：{payload.get('error') or '未知错误'}")
+            payload.pop("turnStartSnapshots", None)
+        else:
+            initial = None
+            if start > 1:
+                contexts = combat_replay.build_turn_contexts(self.engine, baseline.get("stepFrames") or [])
+                initial = contexts.get(start)
+                if initial is None:
+                    raise RuntimeError(f"缺少第 {start} 回合推理上下文，无法执行中途接管。")
+            progress(f"正在由模型从第 {start} 回合接管战斗…")
+            observed = post_combat.Observations(self.engine, model_name) if "postCombat" in identity else None
+            if not self.legacy:
+                options["player_frames"] = combat_replay.player_frame_index(baseline.get("stepFrames"))
+            result, elapsed = self.client.run_takeover(
+                save, attempt["actions"], observed or self.engine, from_turn=start, max_turns=limit, **options,
+                initial_context=initial,
+                on_heartbeat=lambda hb: progress(f"模型接管中 · 第 {hb.get('turn', '?')} 回合 ({hb.get('step', 0)} 步)…"),
+                check_cancelled=self.check_cancelled,
+            )
+            if not result.get("ok"):
+                raise RuntimeError(f"模型战斗接管失败：{result.get('error') or '未知错误'}")
+            turns = result.get("turns") or []
+            payload = dict(ok=True, fromTurn=start, maxTurns=limit, elapsedMs=round(elapsed, 1),
+                           baselineMs=round(ms, 1), playerWon=bool(attempt.get("won")),
+                           playerFinalHp=(baseline.get("finalSnapshot") or {}).get("hp"),
+                           playerTurns=len(baseline.get("turnStartSnapshots") or {}),
+                           modelEnded=bool(result.get("combatFinished")),
+                           modelWon=result.get("combatWon"),
+                           modelFinalHp=(result.get("finalSnapshot") or {}).get("hp"),
+                           modelTurns=len(turns), modelSteps=int(result.get("modelSteps") or 0), turns=turns)
+            if observed is not None:
+                self.check_cancelled()
+                try:
+                    payload["postCombat"] = post_combat.compare(
+                        recording[0], floor, attempt, None if self.legacy else recording[1],
+                        baseline, result, observed)
+                except Exception as exc:
+                    # A missing reward observation must not discard the verified replay itself.
+                    payload["postCombat"] = {"error": str(exc) or type(exc).__name__}
+        self.api._localize_combat_turns(payload["turns"], self.api._load_game_names(), baseline.get("turnStartSnapshots"))
+        payload.update(mode=identity["mode"], floor=floor, model=model_name, fromCache=False)
+        self.check_cancelled()
+        combat_diff.save_cached(identity, payload, status="completed")
+        return payload
+
+
+def run_combat_takeover_task(args, progress):
+    with closing(CombatSession(args)) as session:
+        return session.analyze(args.floor, max(1, int(args.from_turn)), progress,
+                               limit=max(0, int(args.max_turns)), refresh=args.refresh)
 
 
 def run_combat_diff_task(args, progress):
-    mod_dir = Path(__file__).resolve().parent.parent
-    run, attempt, save_path = _load_combat_context(args.run, args.floor)
-    dotnet, host_dll, game_dir, vocab_dir = _resolve_combat_engine(mod_dir)
-    ckpt, model_name, model_hash = _resolve_model_ckpt(run)
-    identity = combat_diff.build_cache_identity(
-        run_hash=combat_diff.file_sha256(args.run)[:16],
-        floor=args.floor,
-        checkpoint_hash=combat_diff.file_sha256(save_path)[:16],
-        action_prefix_hash=combat_diff.actions_sha256(attempt["actions"])[:16],
-        from_turn=1,
-        max_turns=1,
-        model_hash=model_hash,
-        mode="diff",
-    )
-    if not args.refresh:
-        cached = combat_diff.load_cached(identity)
-        if cached is not None:
-            progress("已读取本地逐回合对比缓存…")
-            out = dict(cached["result"])
-            out["fromCache"] = True
-            return out
-
-    progress("正在加载模型与战斗存档…")
-    engine = _load_advisor_engine(mod_dir, ckpt)
-
-    def check_cancelled():
-        marker = getattr(args, "cancel", None)
-        if marker is not None and marker.exists():
-            from progressive import AnalysisCancelled
-            raise AnalysisCancelled()
-
-    event_choice_keys = _extract_event_choice_keys(run, args.floor)
-    disabled_melted = _extract_disabled_melted(save_path, attempt)
-    frames_root = review.ADVISOR / "frames"
-    client = _create_combat_client(args, dotnet, host_dll, game_dir, vocab_dir)
-    with client:
-        res = combat_diff.analyze_combat_turns(
-            save_path,
-            attempt["actions"],
-            client,
-            engine,
-            attempt=attempt,
-            frames_root=frames_root,
-            event_choice_keys=event_choice_keys,
-            disabled_melted=disabled_melted,
-            on_turn_done=lambda tr, done, total: progress(f"逐回合对比 {done}/{total} · 第 {tr['turn']} 回合…"),
-            check_cancelled=check_cancelled,
-        )
-    if not res.get("ok"):
-        raise RuntimeError(f"逐回合战斗对比失败：{res.get('error') or '未知错误'}")
-
-    turn_snaps = res.pop("turnStartSnapshots", None)
-    _localize_combat_turns(res.get("turns") or [], _load_game_names(), turn_snaps)
-    payload = dict(res)
-    payload["mode"] = "diff"
-    payload["floor"] = args.floor
-    payload["model"] = model_name
-    payload["fromCache"] = False
-    combat_diff.save_cached(identity, payload, status="completed")
-    return payload
+    with closing(CombatSession(args)) as session:
+        return session.analyze(args.floor, 0, progress, refresh=args.refresh)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("task", choices=(
-        "list", "analyze", "combat-takeover", "combat-diff",
-        "practice-spec", "practice-advisor-rebuild", "practice-advisor-reset",
-    ))
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--run", type=Path)
-    parser.add_argument("--floor", type=int, default=0)
-    parser.add_argument("--from-turn", type=int, default=1)
-    parser.add_argument("--max-turns", type=int, default=0)
-    parser.add_argument("--kind", choices=("room", "combat"), default="room")
-    parser.add_argument("--post-room", action="store_true")
-    parser.add_argument("--open-shop", action="store_true")
-    parser.add_argument("--step", type=int, default=0)
-    parser.add_argument("--target-seq", type=int, default=0)
-    parser.add_argument("--attempt-id", default="")
-    parser.add_argument("--advisor-session", default="")
-    parser.add_argument("--advisor-serial", type=int, default=0)
-    parser.add_argument("--review-source", default="")
-    parser.add_argument("--review-category", default="")
-    parser.add_argument("--label", default="")
-    parser.add_argument("--advisor-host", default="127.0.0.1")
-    parser.add_argument("--advisor-port", type=int, default=47800)
-    parser.add_argument("--practice-game", default="")
-    parser.add_argument("--live-episode", type=int, default=-1)
-    parser.add_argument("--character", default="")
-    parser.add_argument("--zero-prefix", action="store_true")
-    parser.add_argument("--timeout", type=float, default=30.0)
-    parser.add_argument("--progressive", action="store_true")
-    parser.add_argument("--preview", type=Path)
-    parser.add_argument("--priority", type=Path)
-    parser.add_argument("--refresh", action="store_true")
-    parser.add_argument("--deep", help="Only enumerate the single-card targets of this review source")
-    parser.add_argument("--desktop-replay", action="store_true")
-    parser.add_argument("--cancel", type=Path)
-    args = parser.parse_args()
+def verify_fight(client, attempt, save, event_keys, disabled, *, require_l3=True):
+    baseline, elapsed = client.run_baseline(save, attempt["actions"], event_choice_keys=event_keys,
+                                            disabled_melted=disabled, capture_frames=True)
+    gate = combat_replay.verify_baseline(baseline, attempt=attempt, frames_root=review.ADVISOR / "frames",
+                                         require_l3_match=require_l3)
+    return baseline, elapsed, gate
+
+
+def verify_run(args):
+    """Read-only checks for Lab. Never load a model or contact a live Advisor."""
+    import practice_verify
+
+    recording = _load_combat_recording(args.run)
+    run, plan, _, by_floor = recording
+    backend = review.RecordingBackend(review.search_game())
+    practice = practice_verify.verify_run(args.run, backend, max_combat_per_floor=0)
+    fights = []
+    mod = Path(__file__).resolve().parent.parent
+    with closing(_create_combat_client(args, *_resolve_combat_engine(mod))) as client:
+        for floor in sorted(set(plan.attempts) | set(by_floor)):
+            result = {"floor": floor, "ok": False}
+            fights.append(result)
+            try:
+                _, attempt, save = _load_combat_context(args.run, floor, recording=recording)
+                result["attempt"] = attempt["attempt"]
+                _, _, gate = verify_fight(client, attempt, save, _extract_event_choice_keys(run, floor),
+                                          _extract_disabled_melted(save, attempt))
+                result.update(gate)
+            except (OSError, ValueError, RuntimeError, LookupError, TimeoutError) as exc:
+                result["error"] = str(exc)
+                client.close()
+    return dict(schema=1, engine=recordings.CURRENT, runHash=combat_diff.file_sha256(args.run),
+                practice=practice, fights=fights)
+
+
+def main(parser, args):
+    combat_engine = sys.modules[__name__]
+    if args.task in ("combat-takeover", "combat-diff") and args.source and args.source.engine == recordings.LEGACY:
+        # Use the frozen checkpoint and frame rules as well as its replay client.
+        import bridge as combat_engine
     if args.task == "analyze":
         if not args.run:
             parser.error("analyze requires --run")
@@ -671,7 +856,14 @@ def main():
             parser.error("combat-takeover requires --run and --floor")
         from progressive import AnalysisCancelled
         try:
-            data = run_combat_takeover_task(args, lambda message: print(message, flush=True))
+            if args.source.engine == recordings.LEGACY and args.from_turn == 1 and args.max_turns == 0:
+                # Single command, frozen analyzer and replay rules. Only the post-fight
+                # observations and their versioned cache are new.
+                with closing(CombatSession(args, legacy=combat_engine)) as session:
+                    data = session.analyze(args.floor, 1, lambda message: print(message, flush=True),
+                                           refresh=args.refresh)
+            else:
+                data = combat_engine.run_combat_takeover_task(args, lambda message: print(message, flush=True))
         except AnalysisCancelled:
             data = {"cancelled": True}
             print("已停止战斗接管。", flush=True)
@@ -680,10 +872,14 @@ def main():
             parser.error("combat-diff requires --run and --floor")
         from progressive import AnalysisCancelled
         try:
-            data = run_combat_diff_task(args, lambda message: print(message, flush=True))
+            data = combat_engine.run_combat_diff_task(args, lambda message: print(message, flush=True))
         except AnalysisCancelled:
             data = {"cancelled": True}
             print("已停止逐回合对比。", flush=True)
+    elif args.task == "verify-run":
+        if not args.run or args.source.engine != recordings.CURRENT:
+            parser.error("verify-run 需要有 0.15 操作日志的已结算对局。")
+        data = verify_run(args)
     elif args.task == "practice-spec":
         if not args.run or args.floor <= 0:
             parser.error("practice-spec requires --run and --floor")
@@ -717,6 +913,7 @@ def main():
             target_seq=args.target_seq,
             attempt_id=args.attempt_id,
             zero_prefix=args.zero_prefix,
+            **({"recovery": json.load(sys.stdin)} if args.practice_history else {}),
             timeout_sec=args.timeout,
         )
     elif args.task == "practice-advisor-reset":
@@ -732,4 +929,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(parser, command)

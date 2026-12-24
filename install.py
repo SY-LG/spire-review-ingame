@@ -1,6 +1,8 @@
 """Install the review mod beside the user's existing local SpireAdvisor."""
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import re
 import subprocess
@@ -15,6 +17,24 @@ sys.path.insert(0, str(PACKAGE / "bridge"))
 import review
 
 MOD_ID = "SpireReviewInGame"
+_step = "begin"
+_rollback = ""
+_target = ""
+
+
+def trace(step, status="running", kind=""):
+    """Last milestone only. No paths, Python output or unfiltered error text."""
+    global _step
+    _step = step
+    try:
+        folder = review.OUTPUT / "diagnostics"
+        folder.mkdir(parents=True, exist_ok=True)
+        origin = "online" if os.environ.get("SPIRE_REVIEW_INSTALL_SOURCE") == "online" else "manual"
+        temp = folder / f"install-{os.getpid()}.tmp"
+        temp.write_text("|".join((step, status, kind, origin, _target)), encoding="utf-8")
+        temp.replace(folder / "install.txt")
+    except OSError:
+        pass
 
 
 def check_game_closed():
@@ -88,25 +108,41 @@ def verify_replay_launch(engine):
 
 
 def install():
+    global _target, _rollback
+    trace("begin")
+    requirements = json.loads((HERE / "compatibility.json").read_text(encoding="utf-8-sig"))
+    _target = installed_version(PACKAGE)
+    trace("game")
     check_game_closed()
+    trace("advisor")
     advisor = review.search_game()
     if advisor is None:
         raise RuntimeError("没有找到本机已安装的 SpireAdvisor。")
     mods = advisor.parent.resolve()
     game = mods.parent
+    trace("versions")
     version = review.read_json(game / "release_info.json").get("version")
-    if version != "v0.115.0":
-        raise RuntimeError(f"这版复盘 Mod 对应游戏 v0.115.0。检测到 {version}。")
-    if review.read_json(advisor / "SpireAdvisor.json").get("version") != "1.9.0":
-        raise RuntimeError("没有检测到已验证的 SpireAdvisor 1.9.0。")
+    if version != requirements["game"]:
+        raise RuntimeError(f"这版复盘 Mod 对应游戏 {requirements['game']}。检测到 {version}。")
+    if review.read_json(advisor / "SpireAdvisor.json").get("version") != requirements["advisor"]:
+        raise RuntimeError(f"没有检测到已验证的 SpireAdvisor {requirements['advisor']}。")
+    trace("files")
+    doctor = HERE / "尖塔复盘自检.exe"
+    if not doctor.is_file():
+        raise RuntimeError("安装包缺少自检程序，请完整解压。")
     if not (PACKAGE / f"{MOD_ID}.dll").is_file():
         raise RuntimeError("没有找到 Mod 的 DLL，请先解压完整安装包。")
+    from recording_source import frozen_path
+    frozen_path()
     package_version = review.read_json(PACKAGE / f"{MOD_ID}.json")["version"]
+    trace("numpy")
     import numpy
+    trace("torch")
     import torch
     if not numpy.__version__ or not torch.__version__:
         raise RuntimeError("Python 环境缺少本地模型依赖。")
 
+    trace("settings")
     settings_path = find_settings()
     settings_before = settings_path.read_bytes()
     settings = review.read_json(settings_path)
@@ -119,6 +155,7 @@ def install():
     mod_settings["mod_list"] = [entry for entry in entries if entry.get("id") != MOD_ID]
     mod_settings["mod_list"].append({"id": MOD_ID, "is_enabled": True, "source": "mods_directory"})
 
+    trace("backup")
     advisor_config = advisor / "SpireAdvisor.config.json"
     config_before = advisor_config.read_bytes() if advisor_config.is_file() else None
     target = inside(mods / MOD_ID, mods)
@@ -132,9 +169,13 @@ def install():
 
     with tempfile.TemporaryDirectory(prefix="spire-review-staging-", dir=game, ignore_cleanup_errors=True) as work:
         staged = inside(Path(work) / MOD_ID, game)
+        trace("prepare")
         shutil.copytree(PACKAGE, staged)
+        shutil.copy2(doctor, staged / "SpireReviewDoctor.exe")
         engine = prepare_replay(staged, game, advisor)
+        trace("launch")
         verify_replay_launch(engine)
+        trace("replace")
         (staged / "bridge" / "python.path").write_text(str(Path(sys.executable).resolve()), encoding="utf-8")
         moved_prior = False
         installed_new = False
@@ -145,6 +186,7 @@ def install():
                 moved_prior = True
             staged.rename(target)
             installed_new = True
+            trace("config")
             review.write_json(settings_path, settings)
             settings_written = True
             if not moved_prior:
@@ -154,6 +196,7 @@ def install():
                 config.update(log_decisions=True, dump_frames=True)
                 review.write_json(advisor_config, config)
         except Exception:
+            _rollback = "rollback"
             if installed_new and target.exists():
                 target.rename(staged)
             if moved_prior and prior.exists():
@@ -164,7 +207,9 @@ def install():
                 replace_bytes(advisor_config, config_before)
             elif advisor_config.is_file():
                 advisor_config.unlink()
+            _rollback = "rolledback"
             raise
+    trace("done", "ok")
     print(f"已安装尖塔复盘 Mod v{package_version}。")
     if moved_prior:
         print(f"旧版已保留在 {backup_root}。")
@@ -175,5 +220,6 @@ if __name__ == "__main__":
     try:
         install()
     except Exception as error:
+        trace(_step, "failed", _rollback or type(error).__name__)
         print(f"安装失败：{error}")
         sys.exit(1)

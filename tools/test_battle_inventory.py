@@ -1,12 +1,15 @@
 """The report and both AI transports use the same public pre-action observation."""
+import base64
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/bridge"))
+import combat_diff
 import combat_replay
 import review
 
@@ -105,11 +108,87 @@ class InventoryTests(unittest.TestCase):
         self.relics[1, r.FLAGS] = s.RelicFlag.MELTED
         self.assertTrue(self.read()["canGainGold"])
 
+    def test_real_pick_requires_whole_matching_frame_except_host_time(self):
+        raw = bytes(range(100))
+        frame = SimpleNamespace(step_id=12, n_actions=4)
+        item = dict(turn=2, step=12, action=0, frame=base64.b64encode(raw))
+        index = combat_replay.player_frame_index([item])
+
+        def match(payload, turn=2, source=index):
+            return combat_replay.matching_player_action(source, turn, frame, payload, s)
+
+        changed = bytearray(raw)
+        changed[4 * s.H.HOST_US] ^= 1
+        self.assertEqual(match(changed), 0)
+        self.assertIsNone(match(raw, turn=1))
+        self.assertIsNone(match(raw, source=combat_replay.player_frame_index([item, item])))
+        self.assertIsNone(match(raw, source=combat_replay.player_frame_index([dict(item, action=4)])))
+        for i in (4 * s.H.STEP_ID, s.GLOBAL_OFFSET, len(raw) - 1):
+            changed = bytearray(raw)
+            changed[i] ^= 1
+            self.assertIsNone(match(changed))
+
+    def test_model_pre_action_state_and_recommendations_from_same_observation(self):
+        self.player[[seat.HP, seat.MAX_HP, seat.STARS, seat.ENERGY, seat.BLOCK]] = [31, 60, 3, 2, 8]
+        actions = np.zeros((1, len(s.ActionCol)), dtype=int)
+        actions[0, s.ActionCol.VERB] = s.Verb.END_TURN
+        tables = {s.Table.SEATS: [self.player], s.Table.RELICS: self.relics, s.Table.ACTIONS: actions,
+                  s.Table.CARDS: self.cards, s.Table.CREATURES: [], s.Table.POTIONS: [],
+                  s.Table.POWERS: [], s.Table.INTENTS: []}
+        frame = SimpleNamespace(step_id=4, table=tables.__getitem__, gvals=self.frame.gvals, n_actions=1)
+        engine = SimpleNamespace(model=SimpleNamespace(vocab=decoder.vocab()))
+        action = dict(row=0, pwin=0)
+        data = dict(ok=True, modelSteps=1, turns=[dict(turn=2, actions=[action])])
+        with patch("spire.proto.parse_frame", return_value=frame), patch.object(review, "search_game", return_value=None):
+            combat_replay.attach_model_steps(data, [(0, 2, 0, b"", [dict(row=0, prob=1)], None)], engine)
+        self.assertEqual((action["before"]["hp"], action["before"]["max_hp"]), (31, 60))
+        context = action["before"]["context"]
+        self.assertEqual((context["block"], context["stars"], context["energy"]), (8, 3, 2))
+        self.assertEqual(len(context["hand"]), 1)
+        self.assertEqual(context["potions"], [])
+        self.assertIn("draw", action["inventory"])
+        self.assertIsNone(action["pwin"])
+        self.assertEqual(action["top"], [dict(label="结束回合", prob=1, ai=True)])
+
+    def test_model_pick_survives_merged_ranking_and_distinguishes_targets(self):
+        a = s.ActionCol
+        actions = np.zeros((7, len(a)), dtype=int)
+        actions[:, a.VERB] = s.Verb.PLAY_CARD
+        actions[:, a.SRC_ROW] = [0, 1, 1, 0, 0, 1, 0]
+        actions[:, a.TGT_ROW] = [0, 0, 0, 1, 1, 1, 0]
+        monsters = np.zeros((2, len(s.CreatureCol)), dtype=int)
+        monsters[:, s.CreatureCol.KIND] = s.CreatureKind.ENEMY
+        monsters[:, s.CreatureCol.MODEL_ID] = 2
+        tables = {s.Table.CARDS: self.cards, s.Table.ACTIONS: actions, s.Table.VARS: [],
+                  s.Table.CREATURES: monsters}
+        frame = SimpleNamespace(n_actions=len(actions), table=tables.__getitem__)
+        alternatives = [dict(row=i, prob=p, banned=i==6)
+                        for i, p in enumerate([.24, .22, .21, .14, .13, .06, 0])]
+        top = combat_diff.model_recommendations(frame, s, decoder.vocab(), {}, alternatives, 0, 5)
+        self.assertEqual(len(top), 4)
+        self.assertEqual([o["prob"] for o in top], [.24, .22, .14, .06])
+        self.assertNotIn("copy_probs", top[0])
+        self.assertEqual(top[1]["copy_probs"], [.22, .21])
+        self.assertEqual(top[2]["copy_probs"], [.14, .13])
+        self.assertTrue(top[0]["label"].endswith("#1"))
+        self.assertTrue(top[1]["label"].endswith("#1"))
+        self.assertTrue(top[2]["label"].endswith("#2"))
+        self.assertEqual([i for i, x in enumerate(top) if x.get("ai")], [0])
+        self.assertEqual([i for i, x in enumerate(top) if x.get("played")], [3])
+        # Even if the selected copy is not the strongest, markers still follow the play.
+        picked = combat_diff.model_recommendations(frame, s, decoder.vocab(), {}, alternatives[::-1], 2, 1)
+        self.assertTrue(picked[1]["ai"] and picked[1]["played"])
+        self.assertEqual(picked[1]["prob"], .22)
+        self.assertEqual(picked[1]["copy_probs"], [.22, .21])
+        other = combat_diff.model_recommendations(frame, s, decoder.vocab(), {}, alternatives, 0, None)
+        self.assertEqual(len(other), 3)
+        self.assertFalse(any(x.get("played") for x in other))
+
     def test_model_rejects_misaligned_turn_step_choice_and_length(self):
         data = dict(ok=True, modelSteps=1, turns=[dict(turn=2, actions=[dict(row=5)])])
-        for trace in [[(0, 1, 5, b"")], [(1, 2, 5, b"")], [(0, 2, 3, b"")], [(0, 2, 5, b"")] * 2]:
+        for trace in [[], [(0, 1, 5, b"")], [(1, 2, 5, b"")], [(0, 2, 3, b"")], [(0, 2, 5, b"")] * 2]:
             with self.assertRaisesRegex(ValueError, "不符"):
-                combat_replay.attach_inventories(data, trace, None)
+                combat_replay.attach_model_steps(data, [(*item, [], None) for item in trace], None)
 
 
 if __name__ == "__main__":

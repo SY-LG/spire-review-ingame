@@ -1,6 +1,8 @@
 /.vs/
 /bin/
 /obj/
+/tools/updates/bin/
+/tools/updates/obj/
 /build/
 /dist/
 /DEVELOPMENT.local.md

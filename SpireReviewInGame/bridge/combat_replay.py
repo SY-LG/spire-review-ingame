@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -28,27 +29,122 @@ def _save_floor_and_act(save_path: Path) -> tuple[int, int]:
     return act, floor
 
 
-def find_combat_checkpoint(archive_dir: Path, act: int, floor: int) -> list[Path]:
-    """Find candidate room-entry .save files for (act, floor), newest first."""
+def find_combat_checkpoint(archive_dir: Path, act: int, floor: int, *, journal, attempt) -> list[Path]:
+    """Use only saves on this lineage captured no later than this combat."""
     if not archive_dir or not archive_dir.is_dir():
         return []
+    key = "combat_begin", attempt["attempt"]
+    if key not in journal.order:
+        return []
     candidates = []
-    for path in sorted(archive_dir.glob("*-room-entry-*.save"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in archive_dir.glob("*-room-entry-*.save"):
         try:
             s_act, s_floor = _save_floor_and_act(path)
         except (OSError, ValueError, KeyError, TypeError):
             continue
         if s_floor == floor and (act < 0 or s_act == act):
             candidates.append(path)
-    return candidates
+    return journal.checkpoints(candidates, key)
 
 
-def _classify_relic_counter_diff(host_raw: bytes, rec_raw: bytes) -> str | None:
-    """Return 'melted', 'transient', or None if host_raw and rec_raw differ ONLY in Table.RELICS COUNTER
+def index_frames(entries_by_folder):
+    """Only a unique, verified path can witness a session/serial pair."""
+    paths = {}
+    duplicates = set()
+    for session, entries in entries_by_folder.items():
+        for path, serial, _, _ in entries:
+            key = session, serial
+            if key in paths:
+                duplicates.add(key)
+            paths[key] = path
+    for key in duplicates:
+        del paths[key]
+    return paths
+
+
+def journal_entries(journal, frames_root, floor=None):
+    """Keep capture-time kind and peek metadata even when using local mirrors."""
+    entries = {}
+    keys = {k for k, e in journal.frames.items() if floor is None or e["floor"] == floor}
+    for session in {k[0] for k in keys}:
+        entries[session] = journal.entries(frames_root / session, floor=floor)
+    return entries
+
+
+# Only cyclic DisplayAmount implementations that show the full interval during
+# IsActivating. A countdown, a limit or a one-shot trigger is not such a cycle.
+# Values name the relic's own dynamic variable. Two intervals are constants
+# in the game and have no associated variable in the observation.
+_RESET_INTERVALS = {
+    "BOOK_OF_FIVE_RINGS": "Cards", "FAKE_HAPPY_FLOWER": "Turns", "GALACTIC_DUST": "Stars",
+    "HAPPY_FLOWER": "Turns", "IRON_CLUB": "Cards", "JOSS_PAPER": "ExhaustAmount",
+    "KUNAI": "Cards", "KUSARIGAMA": "Cards", "LASTING_CANDY": 2, "LETTER_OPENER": "Cards",
+    "NUNCHAKU": "Cards", "ORNAMENTAL_FAN": "Cards", "PAELS_WING": "Sacrifices",
+    "PENDULUM": "Turns", "PEN_NIB": 10, "POLLINOUS_CORE": "Turns", "SHURIKEN": "Cards",
+    "TOY_BOX": "Combats", "TUNING_FORK": "Cards",
+}
+
+
+@lru_cache(maxsize=1)
+def _counter_catalog():
+    from spire.vocab import Catalog, Vocab
+
+    mod = review.search_game()
+    if mod is None:
+        return None
+    try:
+        vocab = Vocab.load(mod / "vocab/vocab.json")
+        catalog = Catalog.load(mod / "vocab/catalog.json", vocab)
+    except (OSError, ValueError, KeyError, TypeError):
+        # The original convergence check remains available without a catalog.
+        return None
+    return catalog if catalog.raw.get("vocab_hash") == vocab.hash else None
+
+
+def _trigger_reset(frame, index, amount):
+    """Check a full-interval/zero pair without changing either model input."""
+    from spire import schema as s
+
+    r, v = s.RelicCol, s.VarCol
+    row = frame.table(s.Table.RELICS)[index]
+    if (amount <= 0 or not frame.gvals[s.G.IN_COMBAT] or frame.gvals[s.G.N_SEATS] != 1
+            or row[r.SEAT] != 0 or row[r.ZONE] != s.ItemZone.OWNED
+            or int(row[r.FLAGS]) & (s.RelicFlag.MELTED | s.RelicFlag.USED_UP)):
+        return False
+    catalog = _counter_catalog()
+    if catalog is None or (frame.vocab_hash, frame.catalog_hash) != (catalog.vocab.hash, catalog.hash):
+        return False
+    vocab = catalog.vocab
+    relic = int(row[r.RELIC_ID])
+    key = _RESET_INTERVALS.get(vocab.name("relic", relic))
+    entry = catalog.entry("relic", relic)
+    if not key or not entry or vocab.name("enum:RelicStatus", int(row[r.STATUS])) not in ("Normal", "Active"):
+        return False
+    if isinstance(key, int):
+        return amount == key and not entry.get("vars") and int(row[r.VAR_CNT]) == 0
+    threshold = entry.get("vars", {}).get(key, {}).get("base")
+    token = vocab.id("var_name", key)
+    variables = frame.table(s.Table.VARS)
+    start, count = int(row[r.VAR_OFF]), int(row[r.VAR_CNT])
+    if token <= 1 or threshold != amount or start < 0 or count <= 0 or start + count > len(variables):
+        return False
+    values = [x for x in variables[start:start + count] if x[v.VAR_ID] == token]
+    if len(values) != 1:
+        return False
+    value = values[0]
+    return bool(value[v.OWNER_TABLE] == s.Table.RELICS and value[v.OWNER_ROW] == index
+                and value[v.TARGET_ROW] == -1 and value[v.FLAGS] == 0
+                and value[v.SHOWN] == value[v.BASE] == value[v.ENCHANTED] == amount)
+
+
+def _classify_relic_counter_diff(host_raw: bytes, rec_raw: bytes, *, allow_resets=False) -> str | None:
+    """Classify differences ONLY in Table.RELICS COUNTER
     (identical STATUS, identical every other byte outside header and RELICS directory CRC):
     - 'melted': every differing row is an inert melted wax relic (FLAGS has WAX|MELTED; STS2 does not
       serialize dead pre-melt counters to .save).
-    - 'transient': at least one non-melted relic has 0 <= host < rec (live-game visual reset lag).
+    - 'reset': each non-melted difference is an exact cycle threshold versus zero.
+    - 'transient': at least one other non-melted relic has 0 <= host < rec and still needs evidence.
+    Only enable reset equivalence for replay validation, never for classifying live observations.
     """
     if len(host_raw) != len(rec_raw) or len(host_raw) <= 64:
         return None
@@ -84,6 +180,7 @@ def _classify_relic_counter_diff(host_raw: bytes, rec_raw: bytes) -> str | None:
         flags_col = int(RelicCol.FLAGS)
         melted_mask = int(RelicFlag.WAX) | int(RelicFlag.MELTED)
         saw_melted = False
+        saw_reset = False
         saw_transient = False
         for r in range(ht.shape[0]):
             for c in range(ht.shape[1]):
@@ -98,11 +195,16 @@ def _classify_relic_counter_diff(host_raw: bytes, rec_raw: bytes) -> str | None:
                     else:
                         h_cnt = int(ht[r, counter_col])
                         r_cnt = int(rt[r, counter_col])
+                        if allow_resets and min(h_cnt, r_cnt) == 0 and _trigger_reset(hf, r, max(h_cnt, r_cnt)):
+                            saw_reset = True
+                            continue
                         if h_cnt < 0 or r_cnt <= h_cnt:
                             return None
                         saw_transient = True
         if saw_transient:
             return "transient"
+        if saw_reset:
+            return "reset"
         if saw_melted:
             return "melted"
         return None
@@ -111,25 +213,33 @@ def _classify_relic_counter_diff(host_raw: bytes, rec_raw: bytes) -> str | None:
 
 
 def _verified_counter_change(kind, *, next_match, end_relic_verified):
-    return kind == "melted" or (kind == "transient" and (next_match or end_relic_verified))
+    return kind in ("melted", "reset") or (kind == "transient" and (next_match or end_relic_verified))
 
 
 def verified_combat_frame(host_raw: bytes, recorded_raw: bytes, *,
                           next_match=False, end_relic_verified=False) -> bool:
-    """Only accept delayed resets with an independent later or terminal witness."""
+    """Other counter delays still need an independent later or terminal witness."""
     if len(host_raw) <= 64 or len(recorded_raw) <= 64:
         return False
     if host_raw[64:] == recorded_raw[64:]:
         return True
-    kind = _classify_relic_counter_diff(host_raw, recorded_raw)
+    kind = _classify_relic_counter_diff(host_raw, recorded_raw, allow_resets=True)
     return _verified_counter_change(kind, next_match=next_match, end_relic_verified=end_relic_verified)
 
 
-def _frame_paths(folder: Path, serial: int) -> list[Path]:
+def frame_paths(frames_root, session, serial, files=None):
+    # An empty journal index means there is no witness. Never probe a folder
+    # for another recording with the same name after the lineage was selected.
+    if files is not None:
+        path = files.get((session, serial))
+        return [path] if path else []
+    if not session or Path(session).name != session or session in (".", ".."):
+        return []
+    folder = frames_root / session
     return list(folder.glob(f"{serial:05d}-*.bin")) or list(folder.glob(f"{serial:06d}-*.bin"))
 
 
-def _queued_selection(choice, use, after, frames_root, decoder):
+def _queued_selection(choice, use, after, frames_root, decoder, files):
     """Require one continuous selection, a queued use, and a separate post-use decision."""
     session, serial = choice.get("session"), choice.get("serial")
     cards = (choice.get("data") or {}).get("combatCards")
@@ -148,7 +258,7 @@ def _queued_selection(choice, use, after, frames_root, decoder):
     queued_from = None
     hashes = []
     for pick, number in enumerate(range(serial - len(cards), serial + 2)):
-        paths = _frame_paths(frames_root / session, number)
+        paths = frame_paths(frames_root, session, number, files)
         if len(paths) != 1:
             raise ValueError(f"画面 {number} 缺失或存在多份")
         raw = paths[0].read_bytes()
@@ -192,7 +302,7 @@ def prepare_queued_potions(attempt: dict, frames_root: Path) -> dict:
                 updated = actions.copy()
                 decoder = review.RecordingBackend(review.search_game())
             after = actions[i + 2] if i + 2 < len(actions) else None
-            updated[i] = _queued_selection(choice, use, after, frames_root, decoder)
+            updated[i] = _queued_selection(choice, use, after, frames_root, decoder, attempt.get("_frame_files"))
         except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError) as exc:
             raise RuntimeError(f"无法核对选牌期间的用药（第 {choice.get('round')} 回合）{exc}") from exc
     return dict(attempt, actions=updated) if updated is not None else attempt
@@ -219,17 +329,18 @@ def verify_frame_digests(
     end_relic_verified: bool = False,
     stale_begin_key: tuple[str, int] | None = None,
     required: dict | None = None,
+    files: dict | None = None,
 ) -> dict:
     """L3 verification: compare SpireHost frame body SHA-256 against recorded Advisor .bin frames.
 
     Only checks actions whose (session, serial) is unique within this combat, avoiding false
     positives when fast consecutive inputs share one Advisor polling serial or when a fast T1
     action inherited the stale pre-combat serial recorded at combat_begin.
-    Require exact convergence after a delayed relic display reset. For a final decision,
-    the independently recorded end-of-combat relic state can supply that proof.
+    Except for verified interval/zero pairs, require exact convergence after a delayed reset.
+    For a final decision, the independently recorded end-of-combat relic state can supply that proof.
     """
     pending = dict(required or {})
-    if frames_root is None or not frames_root.is_dir():
+    if files is None and (frames_root is None or not frames_root.is_dir()):
         frame_digests, unavailable = [], len(frame_digests)
     else:
         unavailable = 0
@@ -253,6 +364,7 @@ def verify_frame_digests(
 
     checked = 0
     matched = 0
+    trigger_resets = 0
     mismatched: list[dict] = []
     transient_candidates: list[tuple[int, dict]] = []
     missing = unavailable
@@ -272,13 +384,9 @@ def verify_frame_digests(
         if serial_counts[(session, serial)] > 1:
             skipped_shared += 1
             continue
-        sess_dir = frames_root / session
-        if not sess_dir.is_dir():
-            missing += 1
-            continue
-        matches = _frame_paths(sess_dir, serial)
+        matches = frame_paths(frames_root, session, serial, files)
         key = session, serial
-        if not matches or (key in pending and len(matches) != 1):
+        if len(matches) != 1:
             missing += 1
             continue
         bin_path = matches[0]
@@ -302,10 +410,13 @@ def verify_frame_digests(
             results_seq.append(False)
             entry = {"seq": item.get("seq"), "serial": serial, "hostSha": host_sha[:12], "recSha": rec_sha[:12]}
             host_raw = host_raw_by_sha.get(host_sha)
-            kind = _classify_relic_counter_diff(host_raw, raw) if host_raw is not None else None
+            kind = _classify_relic_counter_diff(host_raw, raw, allow_resets=True) if host_raw is not None else None
             if kind == "melted":
                 # Dead pre-melt counter on an already-melted wax relic; persists harmlessly across the combat
                 matched += 1
+            elif kind == "reset":
+                # Never use a tolerated frame to prove a different counter delay.
+                trigger_resets += 1
             elif kind == "transient":
                 transient_candidates.append((chk_idx, entry))
             else:
@@ -316,7 +427,7 @@ def verify_frame_digests(
 
     # Accept a transient relic counter candidate if a later checked frame converged back to exact match,
     # OR if it was the final checked action of the combat AND end-of-combat relicEvidence digest matched.
-    transient_relic = 0
+    transient_relic = trigger_resets  # Preserve the total for consumers of older reports.
     for chk_idx, entry in transient_candidates:
         if _verified_counter_change("transient", next_match=any(results_seq[chk_idx + 1:]),
                                     end_relic_verified=chk_idx == len(results_seq) - 1 and end_relic_verified):
@@ -331,6 +442,7 @@ def verify_frame_digests(
         "skipped_shared": skipped_shared,
         "skipped_stale": skipped_stale,
         "transient_relic": transient_relic,
+        "trigger_resets": trigger_resets,
         "mismatched": mismatched,
     }
 
@@ -398,6 +510,7 @@ def verify_baseline(
         end_relic_verified=end_relic_verified,
         stale_begin_key=stale_begin_key,
         required=_required_queue_frames(attempt),
+        files=(attempt or {}).get("_frame_files"),
     )
     if require_l3_match and l3["mismatched"]:
         first = l3["mismatched"][0]
@@ -510,10 +623,33 @@ def cleanup_context(engine, game_id: str) -> None:
             pass
 
 
-def attach_inventories(result, observations, engine):
-    """Join only the model's own pre-action observations, after the host confirms the action log."""
-    if not result.get("ok") or not observations:
+def player_frame_index(frames):
+    """Index only the verified replay belonging to this fight. Ambiguous steps cannot be marked."""
+    index = {}
+    for item in frames or ():
+        if item.get("frame") and type(item.get("action")) is int:
+            key = (item.get("turn"), item.get("step"))
+            index[key] = None if key in index else item
+    return index
+
+
+def matching_player_action(index, turn, frame, raw, schema):
+    item = (index or {}).get((turn, int(frame.step_id)))
+    if not item or not 0 <= item["action"] < frame.n_actions:
+        return None
+    player = base64.b64decode(item["frame"])
+    # Compare the entire encoded decision, including legal targets, except for the host clock.
+    clock = int(schema.H.HOST_US) * 4
+    if player[:clock] == raw[:clock] and player[clock + 4:] == raw[clock + 4:]:
+        return item["action"]
+    return None
+
+
+def attach_model_steps(result, observations, engine, player_frames=None):
+    """Keep each AI branch's own observations and policy output, after host confirmation."""
+    if not result.get("ok"):
         return result
+    import combat_diff
     from spire import schema
     from spire.proto import parse_frame
 
@@ -522,13 +658,30 @@ def attach_inventories(result, observations, engine):
         raise ValueError("AI 重打画面数与操作数不符")
     mod = review.search_game()
     names = review.game_choice_titles(mod.parent.parent) if mod else {}
-    for index, ((turn, action), (step, observed_turn, chosen, raw)) in enumerate(zip(actions, observations)):
+    for index, ((turn, action), observation) in enumerate(zip(actions, observations)):
+        step, observed_turn, chosen, raw, candidates, pwin = observation
         if (index, turn, action["row"]) != (step, observed_turn, chosen):
             raise ValueError("AI 重打画面与操作不符")
         frame = parse_frame(raw)
         seats = frame.table(schema.Table.SEATS)
         seat = seats[0] if len(seats) else None
-        action["inventory"] = review.combat_inventory(frame, schema, engine.model.vocab, names, seat)
+        vocab = engine.model.vocab
+        action["inventory"] = review.combat_inventory(frame, schema, vocab, names, seat)
+        context = review.combat_context(frame, schema, vocab, names, seat)
+        if seat is not None and int(seat[schema.SeatCol.PRIVATE_VISIBLE]) == 1:
+            context.update(review.seat_context(frame, schema, vocab, names, seat))
+            context["stars"] = review.hand_stars(seat, schema)
+        action["before"] = dict(
+            hp=int(seat[schema.SeatCol.HP]) if seat is not None else None,
+            max_hp=int(seat[schema.SeatCol.MAX_HP]) if seat is not None else None,
+            context=context,
+        )
+        # Keep the host's displayed precision. A missing estimate must not become a zero.
+        if review.probability(pwin) is None:
+            action["pwin"] = None
+        actual = matching_player_action(player_frames, turn, frame, raw, schema)
+        action["top"] = combat_diff.model_recommendations(
+            frame, schema, vocab, names, candidates or (), chosen, actual)
     return result
 
 
@@ -612,6 +765,7 @@ class CombatReplayClient:
         disabled_melted: list[dict] | None = None,
         flags: int = 134216475,
         initial_context: dict | None = None,
+        player_frames=None,
         on_heartbeat=None,
         check_cancelled=None,
     ) -> tuple[dict, float]:
@@ -676,7 +830,7 @@ class CombatReplayClient:
                         peek=False,
                     )
                     chosen = _pick_best_action(res)
-                    observations.append((dec["step"], dec["turn"], chosen, raw))
+                    observations.append((dec["step"], dec["turn"], chosen, raw, res.get("actions"), res.get("pwin")))
                     pwin = float(res.get("pwin") or 0.0)
                     prob = _action_prob(res, chosen)
                     self.proc.stdin.write(json.dumps({"action": chosen, "pwin": pwin, "prob": prob}) + "\n")
@@ -685,7 +839,7 @@ class CombatReplayClient:
                 if line.startswith("@combat-replay "):
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     result = json.loads(line[len("@combat-replay "):])
-                    return attach_inventories(result, observations, engine), dt_ms
+                    return attach_model_steps(result, observations, engine, player_frames), dt_ms
         finally:
             # Clean up isolated game tracker and UXGuard state inside AdvisorEngine
             cleanup_context(engine, game_id)
@@ -740,17 +894,21 @@ def verify_run_baselines(
     frames_root: Path | None = None,
 ) -> list[dict]:
     """Run P2 3-tier baseline verification for every recorded combat in a run."""
+    import run_journal
     run = review.read_json(run_path)
     archive = room_replay.archive_for(run)
     ledger = ledger_path or (review.OUTPUT / "combat-actions.jsonl")
     frames = frames_root or (review.ADVISOR / "frames")
-    by_floor = combat_actions.load(ledger, run)
+    journal = run_journal.load(ledger.parent, run)
+    by_floor = journal.filter_combat(combat_actions.load(ledger, run))
+    files = index_frames(journal_entries(journal, frames))
     results = []
     for floor in sorted(by_floor):
         attempt = combat_actions.final_attempt(by_floor[floor])
         if attempt is None:
             continue
-        candidates = find_combat_checkpoint(archive, attempt["act"], floor) if archive else []
+        attempt = dict(attempt, _frame_files=files)
+        candidates = find_combat_checkpoint(archive, attempt["act"], floor, journal=journal, attempt=attempt)
         if not candidates:
             results.append({
                 "floor": floor,

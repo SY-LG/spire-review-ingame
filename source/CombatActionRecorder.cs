@@ -50,13 +50,6 @@ internal sealed class CombatActionRecorder : IDisposable
     private readonly ConditionalWeakTable<CardModel, int[]> _preSpendEnergy = new();
     private readonly string _instance = Guid.NewGuid().ToString("N");
     private int _disposed;
-    private volatile bool _enabled = true;
-
-    public bool Enabled
-    {
-        get => _enabled;
-        set => _enabled = value;
-    }
 
     private string _session = "";
     private long _serial;
@@ -164,7 +157,7 @@ internal sealed class CombatActionRecorder : IDisposable
     private static void HandDrawPrefix(ICombatState __0, IEnumerable<AbstractModel> __1)
     {
         var recorder = Volatile.Read(ref _active);
-        if (recorder is { Enabled: true, _bar: { } bar } && !PracticeSandbox.IsIsolated &&
+        if (recorder is { _bar: { } bar } && !PracticeSandbox.IsIsolated &&
             __1 is IReadOnlyCollection<AbstractModel> modifiers)
             Safe(() => bar.HandDrawModified(__0, modifiers));
     }
@@ -176,7 +169,7 @@ internal sealed class CombatActionRecorder : IDisposable
             return;
         recorder._session = (string?)__0.Header["game"] ?? "";
         recorder._serial = __0.Serial;
-        if (recorder._enabled && recorder._bar != null && recorder._attemptId.Length != 0)
+        if (recorder._bar != null && recorder._attemptId.Length != 0)
             Safe(recorder.RecordRelicChanges);
     }
 
@@ -189,7 +182,7 @@ internal sealed class CombatActionRecorder : IDisposable
     private void OnCombatSetUp(CombatState combat) => Safe(() =>
     {
         StopRelics();
-        if (_enabled && !PracticeSandbox.IsIsolated && combat.Players.Count == 1)
+        if (!PracticeSandbox.IsIsolated && combat.Players.Count == 1)
             _bar = new CombatRelicRecorder(combat, combat.Players[0]);
     });
 
@@ -211,7 +204,7 @@ internal sealed class CombatActionRecorder : IDisposable
     {
         Safe(() =>
         {
-            if (!_enabled || PracticeSandbox.IsIsolated)
+            if (PracticeSandbox.IsIsolated)
                 return;
             var manager = RunManager.Instance;
             var run = manager?.DebugOnlyGetState();
@@ -229,6 +222,7 @@ internal sealed class CombatActionRecorder : IDisposable
                 attempt = _attemptId;
                 index = _combatIndex;
             }
+            RunJournal.Combat(attempt, null);
             var preCombatSession = _session;
             var preCombatSerial = _serial;
             // Clear stale previous-room serial so fast T1 inputs before Advisor's first combat frame
@@ -270,8 +264,6 @@ internal sealed class CombatActionRecorder : IDisposable
         StopRelics();
         Safe(() =>
         {
-            if (!_enabled)
-                return;
             string attempt;
             int index;
             lock (_gate)
@@ -283,6 +275,7 @@ internal sealed class CombatActionRecorder : IDisposable
                 // Close attempt immediately on first authoritative end event (CombatWon fires before CombatEnded)
                 _attemptId = "";
             }
+            RunJournal.Combat(attempt, won);
             var manager = RunManager.Instance;
             var run = manager?.DebugOnlyGetState();
             var player = run?.Players.Count == 1 ? run.Players[0] : null;
@@ -316,7 +309,7 @@ internal sealed class CombatActionRecorder : IDisposable
     private static void SpendResourcesPrefix(CardModel __instance)
     {
         var recorder = Volatile.Read(ref _active);
-        if (recorder is null || !recorder._enabled)
+        if (recorder is null)
             return;
         Safe(() =>
         {
@@ -499,7 +492,7 @@ internal sealed class CombatActionRecorder : IDisposable
 
     private void WriteAction(string verb, RunState run, CombatState combat, Player player, object? payload, int preEnergy = -1, int preBlock = -1)
     {
-        if (!_enabled || PracticeSandbox.IsIsolated)
+        if (PracticeSandbox.IsIsolated)
             return;
         string attempt;
         int index;

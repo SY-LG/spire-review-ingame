@@ -81,6 +81,22 @@ public static class CombatCheckpointReplay
         return new { ok = false, error = $"unsupported combat replay mode: {mode}" };
     }
 
+    // The first post-combat decision is the only admissible observation.
+    // Failing to encode it must not invalidate a verified action sequence.
+    private static string? RewardFrame(ObsEncoder encoder, Decision decision, int step)
+    {
+        if (decision.Kind != DecisionKind.Reward) return null;
+        try
+        {
+            encoder.EncodeDecision(decision, 1, step, 0);
+            return Convert.ToBase64String(encoder.Payload);
+        }
+        catch (Exception)
+        {
+            return null; // The bridge reports the missing estimate separately.
+        }
+    }
+
     private static object RunBaseline(
         HostSession session,
         RestoreMeltedRelics lifecycle,
@@ -113,6 +129,7 @@ public static class CombatCheckpointReplay
         var stepFrames = new List<object>();
         var resolvedHostActions = new List<int>();
         object? finalSnapshot = null;
+        string? openingDigest = null, rewardFrame = null;
 
         // A queued potion can share the final CardSelect observation with the choice.
         // It still executes as its own matched action, with no intervening Advisor poll.
@@ -170,6 +187,7 @@ public static class CombatCheckpointReplay
                 combatFinished = true;
                 combatWon = player.Creature.IsAlive;
                 finalSnapshot = CaptureSnapshot(player, null);
+                if (captureFrames) rewardFrame = RewardFrame(encoder, decision, hostStep);
                 throw new PolicyStopException("combat_finished");
             }
 
@@ -210,10 +228,18 @@ public static class CombatCheckpointReplay
             // Restore the live request flag only while observing the selection. EnqueueManualUse
             // here would also schedule an effect, duplicating the subsequent use_potion action.
             bool wasQueued = pendingPotion?.IsQueued ?? false;
+            // Compare the independent openings before restoring a queued player input.
+            if (captureFrames && hostStep == 0 && pendingPotion is not null)
+            {
+                encoder.EncodeDecision(decision, 1, hostStep, 0);
+                openingDigest = Convert.ToHexString(SHA256.HashData(encoder.Payload.Slice(64)));
+            }
             try
             {
                 if (pendingPotion is not null) pendingPotion.IsQueued = true;
                 encoder.EncodeDecision(decision, 1, hostStep, 0);
+                if (captureFrames && hostStep == 0)
+                    openingDigest ??= Convert.ToHexString(SHA256.HashData(encoder.Payload.Slice(64)));
             }
             finally
             {
@@ -421,6 +447,8 @@ public static class CombatCheckpointReplay
             stepMismatches,
             turnStartSnapshots,
             finalSnapshot,
+            openingDigest,
+            rewardFrame,
             frameDigests,
             stepFrames = captureFrames ? stepFrames : null,
             resolvedHostActions,
@@ -466,6 +494,7 @@ public static class CombatCheckpointReplay
         object? takeoverStartSnapshot = null;
         object? postTurnSnapshot = null;
         object? finalSnapshot = null;
+        string? rewardFrame = null;
         var turnLogs = new Dictionary<int, List<object>>();
         var turnEndSnapshots = new Dictionary<int, object>();
         long lastHeartbeatTick = Environment.TickCount64;
@@ -490,6 +519,7 @@ public static class CombatCheckpointReplay
                 combatFinished = true;
                 combatWon = player.Creature.IsAlive;
                 finalSnapshot = CaptureSnapshot(player, null);
+                if (fromTurn == 1 && maxTurns == 0) rewardFrame = RewardFrame(encoder, decision, hostStep);
                 if (maxTurns > 0)
                     postTurnSnapshot = finalSnapshot;
                 throw new PolicyStopException("combat_finished");
@@ -761,6 +791,7 @@ public static class CombatCheckpointReplay
             takeoverStartSnapshot,
             postTurnSnapshot,
             finalSnapshot,
+            rewardFrame,
             turns = turnsList,
             abort = result.Abort?.Signature,
         };
@@ -1269,14 +1300,7 @@ public static class CombatCheckpointReplay
 
         public void OnRunSetUp(RunContext ctx)
         {
-            foreach (var relic in ctx.LocalPlayer.Relics)
-            {
-                // LavaRock.HasTriggered is persisted in .save, but its setter in STS2 v0.115.0
-                // does not restore RelicStatus.Disabled after deserialization.
-                if (relic is MegaCrit.Sts2.Core.Models.Relics.LavaRock { HasTriggered: true } &&
-                    relic.Status == RelicStatus.Normal)
-                    relic.Status = RelicStatus.Disabled;
-            }
+            RelicEvidence.RestoreAfterLoad(ctx.LocalPlayer, static (relic, status) => relic.Status = status);
             foreach (var slot in Disabled)
             {
                 var relic = ctx.LocalPlayer.Relics[slot.pos];

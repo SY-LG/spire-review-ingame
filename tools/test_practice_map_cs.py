@@ -69,11 +69,12 @@ Check(selector.Pick([new("A", 0), a], smith).Single() == a, "smith matches pre-u
 Reject(() => selector.Pick([a, new("A", 1, new("enchantment"))], smith), "different enchantments");
 Reject(() => selector.Pick([a, new("A", 1, Props: 1)], smith), "different saved counters");
 var multi = new PracticeRoomStep { Cards = [
-    new() { Id = "B" }, new() { Id = "B" }, new() { Id = "A", Upgrade = 1 }
+    new() { Id = "B", Upgrade = 0 }, new() { Id = "B", Upgrade = 0 }, new() { Id = "A", Upgrade = 1 }
 ] }.RoomCardPick()!;
 Check(selector.Pick([a, b, c], multi).SequenceEqual([b, c, a]), "one prompt can pick distinct copies");
 Reject(() => selector.Pick([a, b], multi), "one copy cannot be selected twice");
 Reject(() => new PracticeRoomStep { Cards = [new()] }.RoomCardPick(), "missing card identity");
+Reject(() => new PracticeRoomStep { Cards = [new() { Id = "B" }] }.RoomCardPick(), "missing level is not zero");
 var reward = new PracticeRoomStep { Kind = "OpenCardReward", Label = "CardReward" };
 Check(reward.Index == -1 && reward.Amount == 0 && reward.RewardId == "" && reward.SubLabel == "",
       "optional reward fields");

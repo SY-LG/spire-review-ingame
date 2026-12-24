@@ -1,9 +1,12 @@
 """Create the Windows installer ZIP from the built mod and replay binaries."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
+import sys
 from zipfile import ZIP_DEFLATED, ZipFile
+from doctor.build import NAME, compile_tool
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +24,8 @@ def main():
     parser.add_argument("--mod-dll", type=Path, required=True)
     parser.add_argument("--spirenet-root", type=Path, required=True)
     parser.add_argument("--dotnet-runtime", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument("--test-doctor", action="store_true", help="Also compile and run the offline diagnostic tests")
     args = parser.parse_args()
 
     manifest = ROOT / MOD / f"{MOD}.json"
@@ -33,6 +38,7 @@ def main():
         Path("LICENSE"): ROOT / "LICENSE",
         Path("CHANGELOG.md"): ROOT / "CHANGELOG.md",
         Path("install.py"): ROOT / "install.py",
+        Path("compatibility.json"): ROOT / "compatibility.json",
         Path("Install-InGame-Review.cmd"): ROOT / "Install-InGame-Review.cmd",
         Path(MOD, manifest.name): manifest,
         Path(MOD, f"{MOD}.dll"): args.mod_dll,
@@ -40,8 +46,11 @@ def main():
         ENGINE / "SpireAdvisor-LICENSE.txt": ROOT / "third_party/SpireAdvisor-LICENSE.txt",
         ENGINE / "SpireHost-LICENSE.txt": ROOT / "third_party/SpireNet-LICENSE.txt",
     }
-    for path in (ROOT / MOD / "bridge").glob("*.py"):
-        files[path.relative_to(ROOT)] = path
+    sys.path.insert(0, str(ROOT / MOD / "bridge"))
+    from recording_source import frozen_path
+    for folder in (ROOT / MOD / "bridge", frozen_path()):
+        for path in folder.glob("*.py"):
+            files[path.relative_to(ROOT)] = path
     for name in (*[f"{assembly}.dll" for assembly in HOST_ASSEMBLIES],
                  "SpireHost.deps.json", "SpireHost.runtimeconfig.json"):
         files[ENGINE / "host" / name] = host_build / name
@@ -60,8 +69,19 @@ def main():
     if missing:
         parser.error("Missing build files: " + ", ".join(missing))
 
-    output = ROOT / "dist" / f"SpireReview-InGame-v{version}.zip"
+    output = args.output_dir / f"SpireReview-InGame-v{version}.zip"
     output.parent.mkdir(exist_ok=True)
+    if args.test_doctor:
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            test = Path(tmp) / "DoctorTests.exe"
+            compile_tool(test, files, tests=True)
+            subprocess.run([str(test), str(output.parent.resolve())], check=True)
+    doctor = output.parent / NAME
+    compile_tool(doctor, files)
+    files[Path(NAME)] = doctor
+    print(doctor)
     temporary = output.with_suffix(".zip.tmp")
     try:
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
@@ -74,6 +94,9 @@ def main():
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)
+    with output.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    output.with_suffix(".zip.sha256").write_text(f"{digest}  {output.name}\n", encoding="ascii")
     print(output)
 
 

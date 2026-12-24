@@ -13,7 +13,7 @@ using MegaCrit.Sts2.Core.Models;
 namespace SpireReviewInGame;
 
 /// <summary>
-/// Schedules AI replays and turn comparisons for the battle tab. The view owns the results.
+/// Owns a single serial stream of AI replays and turn comparisons. The view owns the results.
 /// </summary>
 internal sealed class CombatReviewPanel : IDisposable
 {
@@ -39,16 +39,26 @@ internal sealed class CombatReviewPanel : IDisposable
     private int _activeFloor;
     private CancellationTokenSource? _cts;
     private Task<JsonElement>? _activeTask;
+    private CombatWorker? _worker;
+    private long _idleSince;
     private int _start;
     public bool Busy => _activeTask is not null;
+    public int ActiveFloor => _activeFloor;
+    public bool HasWorker => _worker is not null;
+    public bool BusyOnOtherRun(string path) => Busy && _activeRunPath != path;
+    public event Action<string>? AutomaticWorkerLost;
     public string Progress => _progressText;
     public event Action<string,int,int,JsonElement,string>? Finished;
     public bool Automatic { get; private set; }
+    public bool ReadingCaches => Busy && _start < 0;
     public bool AutomaticDiff => Automatic && _start == 0 && _cts is { IsCancellationRequested: false };
     public bool AutomaticReplay => Automatic && _start > 0 && _cts is { IsCancellationRequested: false };
     public bool Running(string? path, int floor, int start) =>
         _cts is { IsCancellationRequested: false } && _activeRunPath == path && _activeFloor == floor && _start == start;
-    private (string path, int floor, int start)? _priority;
+    private (string path, int floor, int start, bool legacy)? _priority;
+    public bool Waiting(string? path, int floor, int start) =>
+        _priority is { } next && next.path == path && next.floor == floor && next.start == start;
+    public const string Stopped = "分析已停止";
     public bool ManualBusy => Busy && (!Automatic || _priority.HasValue);
     public void Stop() { _priority=null; CancelActive(); }
     public void StopAutomatic() { if (Automatic) CancelActive(); }
@@ -56,8 +66,24 @@ internal sealed class CombatReviewPanel : IDisposable
     {
         if (_priority?.path != path) _priority = null;
         if (Busy && _activeRunPath != path) CancelActive();
+        if (_worker?.RunPath != path) ReleaseWorker();
     }
-    public void Request(string path, int floor, int start, bool automatic = false)
+    private void ReleaseWorker()
+    {
+        if (_worker is not { } worker) return;
+        _worker = null;
+        // The in-flight request owns the stream until its response is drained.
+        _ = (_activeTask ?? Task.CompletedTask).ContinueWith(_ => worker.Dispose(), TaskScheduler.Default);
+    }
+
+    public void ReadCaches(string path, int[] floors)
+    {
+        if (Busy || floors.Length == 0) return;
+        Automatic = true;
+        Launch(path, 0, -1, legacy: false, floors);
+    }
+
+    public void Request(string path, int floor, int start, bool automatic = false, bool legacy = false)
     {
         if (string.IsNullOrEmpty(path) || floor <= 0) return;
         if (Busy)
@@ -68,14 +94,14 @@ internal sealed class CombatReviewPanel : IDisposable
                     Automatic = false;
                 else
                 {
-                    _priority = (path, floor, start);
+                    _priority = (path, floor, start, legacy);
                     CancelActive();
                 }
             }
             return;
         }
         Automatic = automatic;
-        Launch(path, floor, start);
+        Launch(path, floor, start, legacy);
     }
     private volatile string _progressText = "";
 
@@ -87,6 +113,8 @@ internal sealed class CombatReviewPanel : IDisposable
 
     public void Tick()
     {
+        if (!Busy && _worker != null && Environment.TickCount64 - _idleSince >= 120_000)
+            ReleaseWorker();
         if (_activeTask is not { IsCompleted: true })
             return;
 
@@ -98,36 +126,53 @@ internal sealed class CombatReviewPanel : IDisposable
         _activeTask = null;
         _activeRunPath = "";
         _activeFloor = 0;
+        bool cancelled = _cts?.IsCancellationRequested == true;
         _cts?.Dispose();
         _cts = null;
 
         JsonElement data = default;
         string failure = "";
-        bool cancelled = false;
+        _idleSince = Environment.TickCount64;
         try
         {
             data = finished.GetAwaiter().GetResult();
+            if (cancelled) throw new OperationCanceledException();
         }
         catch (OperationCanceledException)
         {
             cancelled = true;
-            failure = "已停止战斗复盘。";
+            failure = Stopped;
         }
         catch (Exception ex)
         {
             failure = "战斗复盘失败：" + ex.Message;
+            // A lost secondary transport can be retried on the primary. A rejected
+            // baseline or malformed response must still surface as a failed result.
+            if (automatic && !cancelled && _start >= 0 && AutomaticWorkerLost != null &&
+                ex is IOException or System.ComponentModel.Win32Exception or TimeoutException or OutOfMemoryException)
+            {
+                AutomaticWorkerLost(failure);
+                return;
+            }
         }
 
-        if (!automatic || !cancelled)
+        if (_start < 0)
+        {
+            // Misses and failed scans go through the normal single-fight path.
+            if (!cancelled && failure.Length == 0)
+                foreach (var hit in data.GetProperty("hits").EnumerateArray())
+                    Finished?.Invoke(doneRun, GetInt(hit, "floor"), GetStr(hit, "mode") == "diff" ? 0 : 1, hit, "");
+        }
+        else if (!automatic || !cancelled)
             Finished?.Invoke(doneRun, doneFloor, _start, data, failure);
         if (_priority is {} next)
         {
             _priority = null;
-            Request(next.path, next.floor, next.start);
+            Request(next.path, next.floor, next.start, legacy: next.legacy);
         }
     }
 
-    private void Launch(string runPath, int floor, int start)
+    private void Launch(string runPath, int floor, int start, bool legacy, int[]? floors = null)
     {
         var task = start == 0 ? "combat-diff" : "combat-takeover";
         var fromTurn = Math.Max(1, start);
@@ -135,11 +180,18 @@ internal sealed class CombatReviewPanel : IDisposable
         var token = _cts.Token;
         _activeRunPath = runPath;
         _activeFloor = floor;
-        _progressText = task == "combat-diff"
+        _progressText = floors != null ? "正在读取本局战斗缓存…" : task == "combat-diff"
             ? $"正在对第 {floor} 层运行逐回合分歧分析…"
             : $"正在由模型从第 {fromTurn} 回合接管第 {floor} 层战斗…";
-        _start = task == "combat-diff" ? 0 : fromTurn;
-        _activeTask = Task.Run(() => ExecuteBridgeTask(task, runPath, floor, fromTurn, token), token);
+        _start = start;
+        if (_worker?.RunPath != runPath || legacy) ReleaseWorker();
+        if (legacy)
+        {
+            _activeTask = Task.Run(() => ExecuteBridgeTask(task, runPath, floor, fromTurn, token), token);
+            return;
+        }
+        var worker = _worker ??= new CombatWorker(_python, _bridge, runPath);
+        _activeTask = Task.Run(() => worker.Send(floor, start, floors, text => _progressText = text, token), token);
     }
 
     private void CancelActive()
@@ -437,6 +489,7 @@ internal sealed class CombatReviewPanel : IDisposable
     public void Dispose()
     {
         CancelActive();
+        ReleaseWorker();
         _cts?.Dispose();
         _cts = null;
     }

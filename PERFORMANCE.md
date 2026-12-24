@@ -2,12 +2,15 @@
 
 ## 日常开发测试
 
-在项目根目录打开 PowerShell。第一条命令运行 Python 单元测试，第二条命令测试 C# 的复盘任务调度和界面状态切换。请使用安装了 .NET 9 SDK 的 `dotnet.exe`。这两项测试无需准备个人录像或基准快照。
+在项目根目录打开 PowerShell。第一条命令运行 Python 单元测试，后两条测试 C# 的复盘任务调度、界面状态切换和战斗分析进程。请使用安装了 .NET 9 SDK 的 `dotnet.exe`。这些测试无需准备个人录像或基准快照。
 
 ```powershell
 python -B -X utf8 -m unittest discover -s tools -p 'test_*.py'
 python -B -X utf8 tools/test_review_switching.py (Get-Command dotnet).Source
+python -B -X utf8 tools/test_combat_worker_cs.py (Get-Command dotnet).Source
 ```
+
+战斗队列测试使用独立的临时工作目录，检查批量命中、双进程分工、同一战斗复用、当前战斗优先、取消、手动插队、校验失败、进程重启和切局。通过模拟 Windows 负载检查资源紧张时的退回行为。整局测速还应分别计时整局报告、自动整场托管和额外逐回合对比，按完成时间计算重叠。逐场核对玩家和 AI 动作、回合状态、结算、分歧及错误，单独记录未通过校验的场次。
 
 ## 整局性能对比
 
@@ -56,4 +59,6 @@ A 用于对照所有其他组。B 和 C 单独验证两项调整。D 验证组�
 4. 没有模型估值、缺重放样本、进程异常、文件变化、未通过校验的结果不得作为提速证据。基准自身无法完成的对局单独列为故障复现。两版都计算相同的结果仍可能包含相同缺陷，保留手工构造的正例和故意错算的反例。
 5. 实机验收时另外观察 Steam 覆盖层、进入和退出游戏、浏览已缓存报告、取消、切局、「分析全部选牌」及游戏流畅度。离线计时不代表这些交互均已验证。
 
-按 F4 后，点击右上角「？」左侧的齿轮，可切换「并行计算」和「局外优先」。完整报告缓存和「分析全部选牌」沿用各自流程。环境变量 `SPIRE_REVIEW_WORKERS` 可设 1 或 2，`SPIRE_REVIEW_PRIORITY` 可设 normal 或 choices。开发故障定位时可设 `SPIRE_REVIEW_TRANSPORT=file` 单独对照文件通信。
+按 F4 后，点击右上角「？」左侧的齿轮，可分别切换「整局复盘加速」和「战斗复盘加速」。游戏内按录制顺序分派楼层，手选节点仍优先。完整报告缓存和「分析全部选牌」沿用各自流程。环境变量 `SPIRE_REVIEW_WORKERS` 只控制整局报告的楼层进程数，可设 1 或 2。离线测速时可将 `SPIRE_REVIEW_PRIORITY` 设为 normal 或 choices。开发故障定位时可设 `SPIRE_REVIEW_TRANSPORT=file` 单独对照文件通信。
+
+战斗加速默认关闭，开启后在本机 `SpireReview` 目录保存 `parallel-battles.enabled`。第二个战斗进程启动前检查 Windows 的可用物理内存和剩余提交额度，两项均需至少 2 GiB。运行时约每秒采样一次。任一项不足 1 GiB 时停止第二个进程的自动任务并交回主进程，保留手动任务。整机 CPU 连续 5 次达到 95% 时，让第二个进程做完当前任务再退出。阈值对不同配置相同，实际数据来自本机。无法读取系统负载时只使用一个战斗进程。

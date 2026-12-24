@@ -121,16 +121,16 @@ def _rest_label(row, floor):
     return clean_choice(row["chosen"])
 
 
-def _finish_fight(before, after, complete, encounter, potions_used, *, died=False):
+def _finish_fight(before, after, complete, encounter, potions_used, *, outcome=None):
     label = "与" + encounter + "战斗" if encounter else "完成战斗"
-    if died:
-        # No reward frame follows death. Keep the final hand's pre-action state intact.
-        after = dict(after, hp=0, pwin=0.0)
+    if outcome:
+        # Settle on a copy. The final hand retains its pre-action model estimate.
+        after = dict(after, hp=outcome["hp"], pwin=float(outcome["won"]))
         complete = True
-        label += " · 死亡"
+        label += " · 通关" if outcome["won"] else " · 死亡"
     point = _point(before, after, label, "fight")
-    if died:
-        # Death is an observed outcome even if the last action had no model estimate.
+    if outcome:
+        # A confirmed outcome remains known even when the last action could not be valued.
         point["review_before"] = before["pwin"]
     estimate = before.get("predicted_hp")
     max_hp = before.get("max_hp")
@@ -153,7 +153,7 @@ def _route_point(row):
     return point
 
 
-def timeline(rows, history, *, death_id=None):
+def timeline(rows, history, *, outcome=None):
     points, battles = [], []
     records = {floor["floor"]: floor for floor in history}
     for number, group in groupby(rows, key=lambda row: row["floor"]):
@@ -171,10 +171,17 @@ def timeline(rows, history, *, death_id=None):
             anchors.setdefault(i, {**floor[i], "stage": label})
 
         for i, row in enumerate(floor):
+            if row.get("observation") == "journal_only":
+                from journal_timeline import DECISIONS
+                category = "route" if row["kind"] == "MAP" else "choice" if row["kind"] in DECISIONS else "action"
+                point = _point(row, row, row["chosen"] or "已记录操作", category)
+                point.update(pwin=None, review_before=None, effects=[], comparison="", conservative_loss=None)
+                summaries.append((i, i, point))
+                continue
             if last_shop is not None and floor[last_shop]["session"] != row["session"]:
                 last_shop = None
                 purchases = []
-            if row["kind"] == "SHOP":
+            if row.get("screen_kind", row["kind"]) == "SHOP":
                 if last_shop is None:
                     shop_entry = i
                     anchor(i, "进入商店")
@@ -213,8 +220,8 @@ def timeline(rows, history, *, death_id=None):
                 index = end if complete else end - 1
                 name = next(encounters, "")
                 potions_used = [step["used_potion"] for step in floor[i:end] if step.get("used_potion")]
-                result = _finish_fight(row, floor[index], complete, name, potions_used,
-                                       died=floor[end - 1]["id"] == death_id)
+                terminal = outcome if outcome and floor[end - 1]["id"] == outcome["id"] else None
+                result = _finish_fight(row, floor[index], complete, name, potions_used, outcome=terminal)
                 anchor(i, "开战 · " + name if name else "开战")
                 summaries.append((index, i, result))
                 battles.append(result["battle"])
@@ -229,7 +236,8 @@ def timeline(rows, history, *, death_id=None):
                 label = clean_choice(chosen)
             elif kind == "REST" and (verb == "CHOOSE_OPTION" or not verb and not chosen.startswith("离开")):
                 label = _rest_label(row, record)
-            elif kind == "EVENT" and verb == "CHOOSE_OPTION" and clean_choice(chosen) not in {"继续", "离开"}:
+            elif kind == "EVENT" and verb == "CHOOSE_OPTION" and (
+                    row.get("journal_id") or clean_choice(chosen) not in {"继续", "离开"}):
                 ancient = row.get("ancient_choice")
                 label = "选择先古遗物" + ancient if ancient else clean_choice(chosen)
             elif kind == "SHOP" and verb == "CHOOSE_OPTION" and row.get("shop_purchase"):
@@ -241,13 +249,18 @@ def timeline(rows, history, *, death_id=None):
                 continue
             after = floor[end]
             if kind == "SHOP":
-                if after["kind"] != "SHOP":
+                if after.get("screen_kind", after["kind"]) != "SHOP":
                     continue
                 if row.get("shop_removal"):
                     removed = next((clean_choice(step["chosen"]) for step in floor[i + 1:end]
                                     if step["chosen"].startswith("移除 ")), "")
                     label = removed or "移除卡牌"
                 purchases.append(label)
+            if row.get("forced_continuation"):
+                if label.startswith("选择选项 #"):
+                    label = "继续对话"
+                summaries.append((end, i, _point(row, after, label, "action")))
+                continue
             result = _point(row, after, label, "choice")
             if kind == "SHOP":
                 result["gold_before"] = row.get("gold")

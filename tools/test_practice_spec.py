@@ -367,90 +367,48 @@ class PracticeSpecTests(unittest.TestCase):
             self.assertFalse(spec_mp["ok"])
             self.assertIn("多选", spec_mp["error"])
 
-    def test_extract_reward_prefix_merges_discard_potion_in_serial_order(self):
+    def test_close_and_reopen_requires_unchanged_verified_return(self):
+        from types import SimpleNamespace as NS
+        import journal_timeline as jt
+        s = NS(Kind=NS(REWARD=1, CARD_REWARD=2, MAP=3), GLOBAL_OFFSET=1, Verb=NS(SKIP=4, CHOOSE_OPTION=5),
+               ActionCol=NS(VERB=0), Table=NS(ACTIONS=0))
+        def frame(kind, body):
+            return NS(kind=kind, vocab_hash=1, payload=body, relic_digest="ABC", n_actions=1,
+                      table=lambda _: {(0, 0): 4})
+        frames = {("s", 1): (frame(1, b"xmenu"),), ("s", 2): (frame(2, b"xcards"),),
+                  ("s", 3): (frame(1, b"ymenu"),)}
+        bindings = {("s", i): (dict(before={"gold": 10}, after={"gold": 10}, verb=verb), 0)
+                    for i, verb in [(1, "CHOOSE_OPTION"), (2, "SKIP")]}
+        plan = NS(synthetic=set(), bindings=bindings)
+        def returned():
+            return jt._unchanged_reward_return(plan, frames, ("s", 1), ("s", 2), s)
+        self.assertTrue(returned())
+        frames["s", 3][0].payload = b"ymissing"
+        self.assertFalse(returned())
+        frames["s", 3][0].payload = b"ymenu"
+        bindings["s", 2][0]["after"]["gold"] = 12
+        self.assertFalse(returned())
+        ledger = NS(claims=[dict(floor=1, session="s", open_frame=1, card_frame=2, returned_frame=3),
+                            dict(floor=1, session="s", open_frame=5, card_frame=6)])
+        self.assertEqual(practice_spec._prior_claims(ledger, 1, "s", 7), ledger.claims[1:])
+
+    def test_reward_prefix_orders_only_committed_potions_before_target(self):
         from types import SimpleNamespace
-        from unittest import mock
-
-        class _Schema:
-            class G:
-                TOTAL_FLOOR = 0
-            class Kind:
-                MAP = 1
-                REWARD = 4
-                CARD_REWARD = 5
-            class Table:
-                ACTIONS = 0
-                POTIONS = 1
-            class ActionCol:
-                VERB = 0
-                SRC_TABLE = 1
-                SRC_ROW = 2
-            class PotionCol:
-                POTION_ID = 0
-                SLOT = 1
-                ZONE = 2
-            class ItemZone:
-                OWNED = 1
-            class Verb:
-                DISCARD_POTION = 5
-                USE_POTION = 6
-                CHOOSE_OPTION = 11
-
-        class _Vocab:
-            def name(self, cat, idx):
-                return {("potion", 42): "CLARITY", ("potion", 77): "FRUIT_JUICE"}.get((cat, idx), "")
-
-        class _Backend:
-            schema = _Schema
-            def vocab(self):
-                return _Vocab()
-
-        class _Frame:
-            def __init__(self, floor, kind, ep=1, actions=None, potions=None):
-                self.gvals = [floor]
-                self.kind = kind
-                self.episode_id = ep
-                self._actions = actions or []
-                self._potions = potions or []
-                self.n_actions = len(self._actions)
-            def table(self, t):
-                return self._actions if t == _Schema.Table.ACTIONS else self._potions
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            sess_dir = root / "frames" / "sess-1"
-            sess_dir.mkdir(parents=True, exist_ok=True)
-            ledger = SimpleNamespace(claims=[
-                {"floor": 7, "session": "sess-1", "open_frame": 720, "card_frame": 0, "type": "gold", "amount": 20},
-                {"floor": 7, "session": "sess-1", "open_frame": 723, "card_frame": 724, "type": "card", "cards": [{"id": "SPUR", "upgrade": 0}]},
-                {"floor": 7, "session": "sess-1", "open_frame": 726, "card_frame": 0, "type": "potion", "id": "TOUCH_OF_INSANITY"},
-            ])
-            entries = [
-                (sess_dir / "00725-Reward.bin", 725, "REWARD", False),
-                (sess_dir / "00726-Reward.bin", 726, "REWARD", False),
-                (sess_dir / "00727-Reward.bin", 727, "REWARD", False),
-            ]
-            stream = [
-                (725, None, False, _Frame(7, _Schema.Kind.REWARD, actions=[[5, 1, 0]], potions=[[42, 0, 1]]), True, 0),
-                (726, None, False, _Frame(7, _Schema.Kind.REWARD, actions=[[6, 1, 0]], potions=[[77, 1, 1]]), True, 0),
-                (727, None, False, _Frame(7, _Schema.Kind.REWARD, actions=[[11, 0, 0]]), True, 0),
-            ]
-            with mock.patch.object(practice_spec.review, "frame_files", return_value=entries), \
-                 mock.patch.object(practice_spec.review, "picked_actions", return_value={}), \
-                 mock.patch.object(practice_spec.review, "recorded_decisions", return_value=stream):
-                steps = practice_spec._extract_reward_prefix_steps(
-                    ledger, 7, "sess-1", 727, "reward", frames_root=root / "frames", backend=_Backend()
-                )
-            self.assertEqual(
-                [(s["kind"], s.get("label"), s.get("index")) for s in steps],
-                [
-                    ("RewardClaim", "GoldReward", -1),
-                    ("RewardClaim", "CardReward", -1),
-                    ("DiscardPotion", "CLARITY", 0),
-                    ("UsePotion", "FRUIT_JUICE", 1),
-                    ("RewardClaim", "PotionReward", -1),
-                ],
-            )
+        def potion(verb, slot=0):
+            return dict(floor=20, kind="POTION", verb=verb, data=dict(id="HEAL", slot=slot)), 0
+        bindings = {("s", 5): potion("USE_POTION"), ("s", 2): potion("DISCARD_POTION"),
+                    ("s", 4): (dict(floor=20, kind="REWARD"), 0), ("s", 6): potion("USE_POTION"),
+                    ("old", 1): potion("USE_POTION")}
+        journal = SimpleNamespace(bindings=bindings, order={k: k[1] for k in bindings})
+        ledger = SimpleNamespace(journal=journal, claims=[dict(floor=20, session="s", open_frame=4,
+                                                               type="gold", amount=7)])
+        def steps():
+            return practice_spec._extract_reward_prefix_steps(ledger, 20, "s", 6, "reward")
+        self.assertEqual([s["kind"] for s in steps()], ["DiscardPotion", "RewardClaim", "UsePotion"])
+        for bad in (potion("SELL"), potion("USE_POTION", True), potion("USE_POTION", -1)):
+            bindings["s", 5] = bad
+            with self.assertRaises(ValueError):
+                steps()
 
     def test_validate_turn_start_advisor_frame_rejects_stale_and_auto(self):
         from unittest import mock
@@ -503,6 +461,10 @@ class PracticeSpecTests(unittest.TestCase):
                 self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 895, 49, target_turn=1, backend=be))
                 self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 898, 49, target_turn=4, backend=be))
                 self.assertEqual(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 896, 49, target_turn=4, backend=be), f_combat)
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(
+                    frames_root, "sess-1", 896, 49, 4, backend=be, verified={}))
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(
+                    frames_root, "sess-1", 896, 48, 4, backend=be, verified={"sess-1": entries}))
                 # target_turn=0 (shared_with_prefix / ReplayBurst) permits previous-round combat frame,
                 # while still rejecting prior-floor MAP and -auto.bin frames.
                 self.assertEqual(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 898, 49, target_turn=0, backend=be), f_prev_round)

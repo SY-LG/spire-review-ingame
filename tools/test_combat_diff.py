@@ -238,11 +238,32 @@ class CombatDiffTests(unittest.TestCase):
         self.assertTrue(identical)
         self.assertEqual(len(top), 3)
         self.assertEqual(top[0]["label"], "打击 → 史莱姆")
-        self.assertAlmostEqual(top[0]["prob"], 0.75, places=5)
+        self.assertAlmostEqual(top[0]["prob"], 0.40, places=5)
+        self.assertEqual(top[0]["copy_probs"], [.40, .35])
         self.assertTrue(top[0]["played"])
         self.assertEqual(top[1]["label"], "打击+ → 史莱姆")
+        self.assertNotIn("copy_probs", top[1])
         self.assertFalse(top[1]["played"])
         self.assertEqual(top[2]["label"], "结束回合")
+
+        # A lower-ranked copy may occur before the group winner. Its estimate,
+        # or the sum of both plays, must never move the group above a better card.
+        mixed = [dict(alts[1], prob=.10, win=.31), dict(alts[2], prob=.16),
+                 dict(alts[3], prob=.07), dict(alts[0], prob=.11, win=.61),
+                 dict(alts[1], prob=.99, banned=True), dict(alts[0], prob=.11)]
+        top, identical = combat_diff.merge_identical_combat_top(
+            frame, _FakeSchema, mixed, 1, lambda idx, opt: str(idx), lambda v: v, limit=2)
+        self.assertFalse(identical)
+        self.assertEqual([entry["label"] for entry in top], ["2", "0"])
+        self.assertEqual(top[1]["copy_probs"], [.11, .10])
+        self.assertEqual((top[1]["prob"], top[1]["win"], top[1]["played"]), (.11, .61, True))
+
+        tied = [dict(alts[1], prob=.16), dict(alts[2], prob=.16), dict(alts[0], prob=None)]
+        top, identical = combat_diff.merge_identical_combat_top(
+            frame, _FakeSchema, tied, 0, lambda idx, opt: str(idx), lambda v: v)
+        self.assertTrue(identical)
+        self.assertEqual([entry["label"] for entry in top], ["1", "2"])
+        self.assertEqual(top[0]["copy_probs"], [.16, None])
 
     def test_missing_final_snapshot_marks_turn_unverifiable_not_diff(self):
         class _FakeClient:

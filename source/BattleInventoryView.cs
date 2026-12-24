@@ -60,9 +60,9 @@ internal sealed partial class ReviewView
         {
             var n = PileSize(inv, p);
             var name = PileNames[(int)p];
-            var active = _pile == p && _pileLens == Lens.Hands;
+            var active = _pile == p;
             var button = Pick(flow, name + " " + (n?.ToString() ?? "—"),
-                () => { if (active) CloseInventory(); else OpenPile(p); },
+                () => { if (active) CloseInventory(); else OpenPile(p, _aiStep, _pileLens); },
                 active, !n.HasValue, n.HasValue ? $"查看操作前的{name}" : "本手缺少可核实的" + name + "记录");
             button.CustomMinimumSize = new Vector2(0, 25);
             button.AddThemeFontSizeOverride("font_size", DetailWidth < 920 ? 14 : 15);
@@ -87,7 +87,7 @@ internal sealed partial class ReviewView
             var art = _itemArt.Get("RELIC", r.Id);
             var text = art.Icon == null ? (r.Name + " " + counter).TrimEnd() : counter;
             var detail = dim ? counter : hint;
-            var chip = Pick(flow, text, () => OpenPile(Pile.Relics),
+            var chip = Pick(flow, text, () => OpenPile(Pile.Relics, _aiStep, _pileLens),
                 tip: ItemTip(r.Name, detail, art.Text.Length > 0 ? art.Text : reason), padding: 3);
             chip.AccessibilityName = (r.Name + " " + detail).TrimEnd();
             chip.CustomMinimumSize = new Vector2(0, 33);
@@ -112,15 +112,14 @@ internal sealed partial class ReviewView
         }
     }
 
-    private BattleInventory? AiInventory(int index)
+    private static BattleInventory? StepInventory(JsonElement action)
     {
-        if (index < 0) return null;
-        var compare = _pileLens == Lens.Rounds;
-        var t = Turn(Result(compare ? 0 : _first), _round);
-        var action = Many(t, compare ? "modelActions" : "actions").ElementAtOrDefault(index);
         var value = Field(action, "inventory");
         return Valid(value) ? value.Deserialize<BattleInventory>(InventoryJson) : null;
     }
+
+    private BattleInventory? AiInventory(int index) =>
+        StepInventory(AtStep(Steps(Turn(ModelResult, _round), _pileLens), index));
 
     private void InventorySidebar()
     {
@@ -141,7 +140,7 @@ internal sealed partial class ReviewView
         var unit = pile == Pile.Relics ? "件" : "张";
         TextCell(bar, PileNames[(int)pile] + "  " + (total.HasValue ? $"{total} {unit}" : "—"), 20, Gold);
         Pick(bar, "关闭", CloseInventory, tip: "关闭明细  ·  Esc");
-        string who = !ai ? "实战" : _pileLens == Lens.Rounds ? AiDecision : AiTakeover;
+        string who = !ai ? "实战" : ModelSource;
         TextCell(_stack, $"{who}  ·  第 {_round} 回合  ·  第 {step + 1} 手前", 14, ai ? AiPurple : Muted);
         var tabs = Row(_stack, 4);
         foreach (var p in Piles)

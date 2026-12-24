@@ -4,6 +4,8 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Entities.Relics;
+using MegaCrit.Sts2.Core.Models.Relics;
 
 namespace SpireReview.Protocol;
 
@@ -11,6 +13,15 @@ namespace SpireReview.Protocol;
 // owner assigned: no clone is inserted into a player's inventory or activated.
 public sealed record RelicEvidence(string digest, string[] ids, int[] counters)
 {
+    // In v0.115.0 the save preserves HasTriggered but the setter does not
+    // restore the icon. Never infer usage from a floor, a counter or a reward.
+    public static void RestoreAfterLoad(Player player, Action<RelicModel, RelicStatus> setStatus)
+    {
+        foreach (var relic in player.Relics)
+            if (relic is LavaRock { HasTriggered: true, Status: RelicStatus.Normal })
+                setStatus(relic, RelicStatus.Disabled);
+    }
+
     public static RelicEvidence? Capture(Player player)
     {
         try

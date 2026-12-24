@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
     <AssemblyName>SpireReviewInGame</AssemblyName>
-    <Version>0.14.4-dev</Version>
+    <Version>0.15.0-dev</Version>
     <Nullable>enable</Nullable>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
@@ -12,14 +12,30 @@
 
   <ItemGroup>
     <Compile Include="source/ReviewMod.cs" />
+    <Compile Include="source/ReviewDiagnostics.cs" />
+    <Compile Include="source/ReviewUpdates.cs" />
+    <Compile Include="source/UpdateView.cs" />
+    <Compile Include="source/RunRating.cs" />
+    <Compile Include="source/RunLuck.cs" />
+    <Compile Include="source/RatingView.cs" />
+    <Compile Include="source/RatingRadar.cs" />
+    <Compile Include="source/RatingAchievements.cs" />
+    <Compile Include="source/RunFilters.cs" />
+    <Compile Include="source/RunSidebar.cs" />
     <Compile Include="source/ReviewHelp.cs" />
+    <Compile Include="source/RunJournal.cs" />
+    <Compile Include="source/RoomActionRecorder.cs" />
     <Compile Include="source/ReplayCheckpointRecorder.cs" />
     <Compile Include="source/RewardActionRecorder.cs" />
     <Compile Include="source/CombatActionRecorder.cs" />
     <Compile Include="source/DecisionRecorder.cs" />
     <Compile Include="source/CombatReviewPanel.cs" />
+    <Compile Include="source/CombatScheduler.cs" />
+    <Compile Include="source/CombatCapacity.cs" />
+    <Compile Include="source/CombatWorker.cs" />
     <Compile Include="source/CombatLab.cs" />
     <Compile Include="source/BattleComparison.cs" />
+    <Compile Include="source/BattleModelStep.cs" />
     <Compile Include="source/BattleInventoryView.cs" />
     <Compile Include="source/CombatRelicBar.cs" />
     <Compile Include="source/CombatRelicRecorder.cs" />

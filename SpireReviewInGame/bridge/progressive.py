@@ -5,6 +5,8 @@ from time import monotonic
 
 import review
 import room_replay
+import run_journal
+import journal_timeline
 
 
 class AnalysisCancelled(BaseException):
@@ -13,66 +15,9 @@ class AnalysisCancelled(BaseException):
 
 
 def deepen(run_path, mod, previous, source, progress, check_cancelled, *, desktop=False, replay_dir=None):
-    """Rebuild the original per-floor inference context and run exactly one comparison job."""
-    if not previous or previous.get("room_replay_revision") != room_replay.REVISION:
-        raise RuntimeError("请先完成本局初版分析。")
-    point = next((p for p in previous["points"] if p.get("review_source") == source
-                  and p.get("review_kind") == "choice"), None)
-    if not point or not any(len(c.get("targets", [])) < c.get("target_count", 0)
-                            for c in point["choice_results"]):
-        raise RuntimeError("该节点没有待分析的单张目标。")
-    run = review.read_json(run_path)
-    if not mod or not room_replay.available(run, replay_dir):
-        raise RuntimeError("缺少房间重放或模型，已保留初版。")
-    floor = point["floor"]
-    sessions = review.find_sessions(run, run_path, review.ADVISOR / "frames")
-    folder = next((f for f in sessions if f.name == point["session"]), None)
-    if not folder:
-        raise RuntimeError("找不到对应的录制，已保留初版。")
-    progress(f"正在还原第 {floor} 层的选牌局面…")
-    recording = review.RecordingBackend(mod)
-    entries = []
-    for entry in review.frame_files(folder):
-        check_cancelled()
-        if recording.decode(entry[0].read_bytes()).gvals[recording.schema.G.TOTAL_FLOOR] == floor:
-            entries.append(entry)
-    logs = review.picked_actions(review.ADVISOR, [folder])
-    character = review.char_key(run["players"][0]["character"])
-    backend = review.SpireNetBackend(mod, review.ADVISOR / "models")
-    replay = room_replay.RoomReplay(run, replay_dir, desktop)
-    replay.deep_source = source
-    replay.check_cancelled = check_cancelled
-    try:
-        replay.ledger = review.reward_actions.load(review.OUTPUT / "reward-actions.jsonl", run)
-        scan = review.scan_frames(folder, entries, backend, logs, character, [],
-                                  tracker=f"{folder.name}:floor:{floor}", defer=True, replay=replay,
-                                  ledger=replay.ledger, ledger_vocab=recording.vocab())
-        origin = None
-        for row, jobs in scan:
-            check_cancelled()
-            if row["id"] == source:
-                origin = row
-            for key, field, work in jobs:
-                if key != source or field != "estimates" or origin is None:
-                    continue
-                last = ""
-                while True:
-                    check_cancelled()
-                    try:
-                        next(work)
-                    except StopIteration as stop:
-                        choices = stop.value
-                        break
-                    status = origin.get("replay_status", "")
-                    if status and status != last:
-                        progress(f"分析全部选牌 · 第 {floor} 层 · {status}")
-                        last = status
-                if not choices or origin.get("replay_status") or replay.client.failed:
-                    raise RuntimeError(origin.get("replay_status") or "未能完成全部选牌的分析，已保留初版。")
-                return merge_deep(previous, point, origin, choices)
-    finally:
-        replay.close()
-    raise RuntimeError("未能核实原选牌节点，已保留初版。")
+    from target_review import expand
+    return expand(run_path, mod, previous, source, progress, check_cancelled,
+                  legacy=False, desktop=desktop, replay_dir=replay_dir)
 
 
 def merge_deep(previous, point, origin, choices):
@@ -109,35 +54,51 @@ def analyze(run_path, mod, emit, priority, progress, advisor=review.ADVISOR, ses
             replay.close()
 
 
+def _prepare_model(backend, character):
+    backend.prepare(character)
+    return backend
+
+
 def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override,
              replay, replay_dir, desktop, check_cancelled):
     check_cancelled()
-    history = review.historic_floors(run, review.game_choice_titles(mod.parent.parent) if mod else None)
-    sessions = (review.find_sessions(run, run_path, advisor / "frames")
-                if sessions_override is None else sessions_override)
-    if not sessions or mod is None:
-        report = review.build_report(run_path, advisor=advisor, mod=mod, progress=progress)
-        check_cancelled()
-        emit(report)
-        return report
+    progress("正在按实际存读档核对本局操作…")
+    plan = run_journal.load(review.OUTPUT, run)
+    if mod is None:
+        raise RuntimeError("缺少 SpireAdvisor，无法解码本局的局面记录。")
+    names = review.game_choice_titles(mod.parent.parent)
+    history = review.historic_floors(run, names)
+    sessions = plan.sessions(advisor / "frames")
+    if sessions_override is not None:
+        supplied = {f.name: f for f in sessions_override}
+        sessions = [supplied.get(f.name, f) for f in sessions]
 
     character = review.char_key((run.get("players") or [{}])[0].get("character"))
     recording = review.RecordingBackend(mod)
-    ledger = review.reward_actions.load(review.OUTPUT / "reward-actions.jsonl", run)
-    reward_log = ledger.labels(review.game_choice_titles(mod.parent.parent))
-    vocab = recording.vocab()
-    if replay is not None:
-        replay.ledger = ledger
+    backend = None
+
+    def model():
+        nonlocal backend
+        if backend is None:
+            progress("正在用房间存档核实操作和结算局面…")
+            backend = review.SpireNetBackend(mod, advisor / "models")
+        return _prepare_model(backend, character)
+
     import combat_steps
-    logs = review.picked_actions(advisor, sessions)
     errors = []
-    combat_log = combat_steps.load_ledger(run, errors)
+    combat_log = plan.filter_combat(combat_steps.load_ledger(run, errors))
+    ledger, grouped = journal_timeline.prepare(plan, run, recording, sessions, check=check_cancelled,
+                                               replay=replay, model=model, combat_log=combat_log)
+    reward_log = ledger.labels(names)
+    vocab = recording.vocab()
+    logs = review.picked_actions(advisor, sessions)
+    combat_steps.bind_inputs(plan, combat_log, recording)
     rows = {}
     groups = {}
     route_picks = {}
     progress("正在读取录制画面和决策日志…")
     for folder in sessions:
-        entries = review.frame_files(folder)
+        entries = grouped[folder.name]
         files = {entry[1]: entry for entry in entries}
         floors = defaultdict(list)
         for row, _ in review.scan_frames(folder, entries, recording, logs, character, errors, ledger=ledger,
@@ -151,28 +112,31 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
             groups[(floor, folder)] = floor_entries
 
     finished_sources = set()
-    backend = None
 
     def report(complete=False):
-        decisions = list(rows.values())
+        decisions = journal_timeline.timeline(plan, rows.values(), names)
         if complete:
             decisions = combat_steps.complete(run, decisions, errors, mod, advisor, sessions, character, progress,
                                                backend=backend, desktop=desktop, replay_dir=replay_dir,
-                                               check=check_cancelled, ledger=combat_log)
+                                               check=check_cancelled, ledger=combat_log, journal=plan,
+                                               entries_by_folder=grouped)
         else:
-            decisions = combat_steps.preview(combat_log, decisions, mod)
+            decisions = combat_steps.preview(combat_log, decisions, mod, journal=plan)
         result = review.assemble_report(run, run_path, history, sessions, decisions, errors, reward_log,
-                                        finished_sources=None if complete else finished_sources, combat_log=combat_log)
+                                        finished_sources=None if complete else finished_sources, combat_log=combat_log,
+                                        journal=plan)
         if complete and replay is not None:
             if not replay.client.failed:
                 result["room_replay_revision"] = room_replay.REVISION
             else:
                 result["replay_failure"] = replay.client.error
                 result["warnings"].insert(0, "房间重放进程中断。")
-        return result
+        return journal_timeline.report_summary(plan, result, complete)
 
     emit(report())
     check_cancelled()
+    if not groups:
+        return report(complete=True)
     progress("已显示录制中的估值，正在启动模型…")
     import floor_parallel
     choices = os.environ.get("SPIRE_REVIEW_PRIORITY") == "choices"
@@ -187,7 +151,7 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
             priority, progress, lambda: emit(report()), check_cancelled,
         )
     else:
-        backend = review.SpireNetBackend(mod, advisor / "models")
+        backend = backend or review.SpireNetBackend(mod, advisor / "models")
 
         def publish(count, pending, selected):
             progress(f"正在复算 {count}/{len(rows)} 个局面 · 待算备选 {pending}{selected}")

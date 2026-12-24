@@ -141,7 +141,7 @@ class DesktopReplay:
             raise RuntimeError(info.get("error") or "桌面重放程序未就绪")
         self.ready = True
 
-    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=()):
+    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=(), page_number=None):
         from room_replay import decode_response
 
         if self.failed:
@@ -150,7 +150,7 @@ class DesktopReplay:
         try:
             if self.job is None:
                 self._start()
-            command = [str(file), actions, flags, fork, seed, disabled_melted, counter_states]
+            command = [str(file), actions, flags, fork, seed, disabled_melted, counter_states, page_number]
             if self.pipe:
                 self.pipe.send(command, REQUEST_TIMEOUT)
                 result = self.pipe.receive(REQUEST_TIMEOUT)
@@ -240,9 +240,9 @@ def worker(job, directory, transport):
             command = pipe.receive(None) if pipe else receive(inbox, 90, stop)
             if command is None:
                 break
-            path, actions, flags, fork, seed, disabled_melted, counter_states = command
+            path, actions, flags, fork, seed, disabled_melted, counter_states, page_number = command
             try:
-                data = replay.request(Path(path), actions, flags, fork, seed, disabled_melted, counter_states)
+                data = replay.request(Path(path), actions, flags, fork, seed, disabled_melted, counter_states, page_number)
             except RuntimeError as exc:
                 respond({"error": str(exc)})
                 return

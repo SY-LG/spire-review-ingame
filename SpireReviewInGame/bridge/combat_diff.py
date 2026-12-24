@@ -14,7 +14,7 @@ import review
 import room_replay
 
 
-COMBAT_CACHE_SCHEMA = 7
+COMBAT_CACHE_SCHEMA = 9
 
 
 def _card_key(card: dict) -> tuple:
@@ -214,7 +214,7 @@ def build_cache_identity(
 
 
 def cache_path_for(identity: dict, cache_dir: Path | None = None) -> Path:
-    root = cache_dir or (review.OUTPUT / "combat-cache" / "battle-inventory")
+    root = cache_dir or (review.OUTPUT / "combat-cache" / "journal-0150")
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     return root / f"{digest}.json"
 
@@ -335,44 +335,86 @@ def _combat_action_equiv_key(frame, schema, action_row: int):
 
 
 def merge_identical_combat_top(frame, schema, alternatives, chosen: int, label_for, prob_fn, *, limit: int = 3) -> tuple[list[dict], bool]:
-    """Build Top-K combat recommendations merging mechanically identical hand-card actions.
+    """Show the highest-weight legal copy of each play, retaining the player's marker."""
+    rows = _merged_rows(frame, schema, alternatives, chosen, prob_fn)[:limit]
+    identical = bool(rows and rows[0]["played"] and rows[0]["option"]["row"] != chosen)
+    for row in rows:
+        option = row.pop("option")
+        row["label"] = label_for(option["row"], option)
+    return rows, identical
 
-    Returns (top_list, identical_to_top1).
-    """
-    chosen_key = _combat_action_equiv_key(frame, schema, chosen) if isinstance(chosen, int) and chosen >= 0 else None
-    merged: list[dict] = []
-    by_key: dict[tuple, dict] = {}
-    identical_to_top1 = False
 
+def _merged_rows(frame, schema, alternatives, chosen, prob_fn):
+    # Rank individual actions first. Stable ordering keeps Advisor's tie-break and
+    # the representative's label, weight and estimate all from the same action.
+    ranked = []
     for option in alternatives:
         index = option.get("row")
-        if not isinstance(index, int) or index < 0 or option.get("banned"):
+        if type(index) is not int or index < 0 or option.get("banned"):
             continue
+        ranked.append((option, prob_fn(option.get("prob"))))
+    ranked.sort(key=lambda pair: pair[1] if pair[1] is not None else -1, reverse=True)
+    chosen_key = _combat_action_equiv_key(frame, schema, chosen) if type(chosen) is int and chosen >= 0 else None
+    by_key = {}
+    seen = set()
+    for option, prob in ranked:
+        index = option["row"]
+        if index in seen:
+            continue
+        seen.add(index)
         key = _combat_action_equiv_key(frame, schema, index)
-        prob = prob_fn(option.get("prob"))
-        win = prob_fn(option.get("win"))
-        is_played = (index == chosen) or (chosen_key is not None and key == chosen_key)
-        if not merged and chosen >= 0 and index != chosen and is_played:
-            identical_to_top1 = True
         existing = by_key.get(key)
         if existing is not None:
-            if prob is not None:
-                existing["prob"] = min(1.0, (existing["prob"] or 0.0) + prob)
-            if is_played:
-                existing["played"] = True
+            existing.setdefault("copy_probs", [existing["prob"]]).append(prob)
             continue
-        if len(merged) >= limit:
-            continue
-        entry = dict(
-            label=label_for(index, option),
-            prob=prob,
-            win=win,
-            played=is_played,
-        )
-        by_key[key] = entry
-        merged.append(entry)
+        by_key[key] = dict(option=option, prob=prob, win=prob_fn(option.get("win")), played=key == chosen_key)
+    return list(by_key.values())
 
-    return merged, identical_to_top1
+
+def _model_choice_label(frame, schema, vocab, names, index):
+    text = review.action_label(frame, index, schema, vocab, names)
+    row = frame.table(schema.Table.ACTIONS)[index]
+    verb = row[schema.ActionCol.VERB]
+    if verb not in (schema.Verb.PLAY_CARD, schema.Verb.USE_POTION):
+        return text
+    enemies = frame.table(schema.Table.CREATURES)
+    target = int(row[schema.ActionCol.TGT_ROW])
+    col = schema.CreatureCol
+    if not 0 <= target < len(enemies) or enemies[target][col.KIND] != schema.CreatureKind.ENEMY:
+        return text
+    def name(creature):
+        return review.vocab_label(vocab, "monster", creature[col.MODEL_ID], names) or "未识别的敌人"
+    target_name = name(enemies[target])
+    if verb == schema.Verb.USE_POTION or " → " not in text:
+        text += " → " + target_name
+    # Number duplicate enemies in the same order as the pre-action panel.
+    same = [i for i, creature in enumerate(enemies)
+            if creature[col.KIND] == schema.CreatureKind.ENEMY and name(creature) == target_name]
+    return text + (f" #{same.index(target) + 1}" if len(same) > 1 else "")
+
+
+def model_recommendations(frame, schema, vocab, names, candidates, chosen, actual):
+    """Use the same single-action ranking as the real hand. Keep both confirmed picks."""
+    if not 0 <= chosen < frame.n_actions:
+        raise ValueError("AI 操作不在当前画面中")
+    rows = _merged_rows(frame, schema, candidates, chosen, review.probability)
+    top = []
+    for rank, row in enumerate(rows):
+        index = row["option"]["row"]
+        if index >= frame.n_actions:
+            raise ValueError("AI 备选操作不在当前画面中")
+        played = actual is not None and (actual == index or is_identical_card_choice(frame, schema, actual, index))
+        if rank >= 3 and not row["played"] and not played:
+            continue
+        item = dict(label=_model_choice_label(frame, schema, vocab, names, index), prob=row["prob"])
+        if "copy_probs" in row:
+            item["copy_probs"] = row["copy_probs"]
+        if row["played"]:
+            item["ai"] = True
+        if played:
+            item["played"] = True
+        top.append(item)
+    return top
 
 
 def analyze_combat_turns(
@@ -412,7 +454,20 @@ def analyze_combat_turns(
             "turns": [],
         }
 
+    return compare_verified_turns(
+        save_path, recorded_actions, client, engine, baseline, base_ms,
+        event_actions=event_actions, event_choice_keys=event_choice_keys, disabled_melted=disabled_melted,
+        on_turn_done=on_turn_done, check_cancelled=check_cancelled,
+    )
+
+
+def compare_verified_turns(
+    save_path, recorded_actions, client, engine, baseline, base_ms, *,
+    event_actions=None, event_choice_keys=None, disabled_melted=None, on_turn_done=None, check_cancelled=None,
+):
+    """Each simulated turn inherits the player's history, never the whole-fight AI history."""
     turn_contexts = combat_replay.build_turn_contexts(engine, baseline.get("stepFrames") or [])
+    player_frames = combat_replay.player_frame_index(baseline.get("stepFrames"))
     turn_snaps_raw = baseline.get("turnStartSnapshots") or {}
     turns = sorted(int(k) for k in turn_snaps_raw.keys())
     player_final = baseline.get("finalSnapshot")
@@ -451,6 +506,7 @@ def analyze_combat_turns(
             event_choice_keys=event_choice_keys,
             disabled_melted=disabled_melted,
             initial_context=turn_ctx,
+            player_frames=player_frames,
             check_cancelled=check_cancelled,
         )
         m_ended = bool(res.get("combatFinished")) and not bool(res.get("stoppedAtTurnLimit"))
@@ -494,6 +550,7 @@ def analyze_combat_turns(
             "reasons": reasons,
             "playerEnded": p_ended,
             "modelEnded": m_ended,
+            "modelWon": m_won,
             "playerHpAfter": (p_post or {}).get("hp"),
             "modelHpAfter": (m_post or {}).get("hp"),
             "playerActions": player_actions_by_turn.get(t, []),

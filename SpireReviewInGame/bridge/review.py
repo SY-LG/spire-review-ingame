@@ -13,7 +13,7 @@ import re
 import struct
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
@@ -185,7 +185,7 @@ def edit_recording(restore=False):
     return "录制已开启。以后直接开游戏，打完从「打开复盘」查看。"
 
 
-def list_runs(limit=40):
+def list_runs(limit=None):
     root = ROAMING / "SlayTheSpire2/steam"
     if not root.exists():
         return []
@@ -601,7 +601,12 @@ def branch_label(frame, index, schema, vocab, names):
         return "移除卡牌"
     from event_branches import event_actions
 
-    _, key = event_actions(frame, vocab)[index]
+    row, key = event_actions(frame, vocab)[index]
+    if key == "RELIC_OPTION":
+        from journal_bind import referenced_relic
+        offered = referenced_relic(frame, row, schema, vocab)
+        if offered:
+            return model_title(names, "relic", offered)
     if frame.gvals[schema.G.EVENT_FLAGS] & schema.EventFlag.ANCIENT:
         action = frame.table(schema.Table.ACTIONS)[index]
         option = frame.table(schema.Table.OPTIONS)[action[schema.ActionCol.SRC_ROW]]
@@ -621,24 +626,9 @@ def branch_label(frame, index, schema, vocab, names):
 
 def branch_waits(before, picked, following, backend, recording_vocab=None):
     from branch_frames import same_room
+    from choice_flow import menu_phase
 
-    s = backend.schema
-    if not same_room(before, following):
-        return False
-    # A visible child menu is also a decision of its own. Settle the
-    # parent only after the same menus that the simulated policy resolves.
-    if following.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM, s.Kind.BUNDLE, s.Kind.CARD_REWARD):
-        return True
-    if before.kind == s.Kind.EVENT and following.kind == s.Kind.REWARD:
-        # Flow discovery precedes the first inference of a new worker. Read
-        # the installed Advisor vocabulary already used to decode the recording.
-        vocab = backend.vocab()
-        if vocab is None:
-            vocab = recording_vocab
-        if vocab is None:
-            raise ValueError("缺少识别事件奖励所需的 Advisor 词表")
-        return vocab.name("event", before.gvals[s.G.EVENT_ID]) == "THE_LEGENDS_WERE_TRUE"
-    return False
+    return same_room(before, following) and menu_phase(before.kind, following, backend.schema) == "child"
 
 
 def capture_branch_context(backend, session):
@@ -655,10 +645,25 @@ def room_choice_actions(frame, schema):
     if frame.kind in (schema.Kind.CARD_REWARD, schema.Kind.BUNDLE):
         return card_reward_options(frame, schema)
     verbs = {schema.Verb.CHOOSE_OPTION, schema.Verb.PICK_OFFER_CARD}
-    if frame.kind == schema.Kind.SHOP:
+    # A rest site can still offer another operation when leaving becomes legal.
+    if frame.kind in (schema.Kind.SHOP, schema.Kind.REST):
         verbs.add(schema.Verb.PROCEED)
     return [i for i, action in enumerate(frame.table(schema.Table.ACTIONS))
             if action[schema.ActionCol.VERB] in verbs]
+
+
+def forced_event(records, pos, end, schema):
+    """Potion actions do not create event alternatives. A deck target can."""
+    import single_target
+
+    if len(room_choice_actions(records[pos][3], schema)) != 1:
+        return False
+    for i in range(pos + 1, len(records)):
+        if records[i][0] == end:
+            return True
+        if single_target.options(records[i][3], schema):
+            return False
+    return False
 
 
 def iter_choice_scores(backend, pending, following, session, serial, expected, replay=None, folder=None, entries=(), logs=None):
@@ -670,8 +675,15 @@ def iter_choice_scores(backend, pending, following, session, serial, expected, r
         observed["replay_status"] = "缺少可验证的房间重放，备选未估值"
         return []
     try:
-        return (yield from replay.choices(backend, pending, following, session, serial, expected,
-                                          folder, entries, logs))
+        results = yield from replay.choices(backend, pending, following, session, serial, expected,
+                                            folder, entries, logs)
+        if results:
+            legal = room_choice_actions(pending[0], backend.schema)
+            if Counter(c.get("action") for c in results) != Counter(legal):
+                observed["replay_status"] = "备选估值与原始菜单的可选操作不符"
+                observed["alternatives_blocked"] = True
+                return []
+        return results
     except (OSError, ValueError, IndexError, KeyError, RuntimeError):
         observed["replay_status"] = replay.client.error or "房间重放未完成，备选未估值"
         return []
@@ -707,6 +719,7 @@ def finish_scores(work):
 
 def recorded_decisions(folder, entries, backend, logs, errors=None, ledger=None, vocab=None):
     used = defaultdict(int)
+    plan = getattr(ledger, "journal", None)
     for path, serial, kind, automatic in entries:
         try:
             frame = backend.decode(path.read_bytes())
@@ -714,17 +727,28 @@ def recorded_decisions(folder, entries, backend, logs, errors=None, ledger=None,
             if errors is not None and len(errors) < 3:
                 errors.append(f"有画面无法读取（{type(exc).__name__}）。")
             continue
-        if ledger is not None:
+        if plan is not None:
+            from journal_timeline import attach
+            frame = attach(plan, folder.name, serial, frame, backend, vocab)
+            if frame is None:
+                continue
+        elif ledger is not None:
             frame = ledger.attach(frame, folder.name, serial, backend, vocab)
         key = (folder.name, int(frame.step_id), kind)
         matches = logs.get(key, ())
         actual = {}
-        if not automatic and used[key] < len(matches):
+        if (not automatic and used[key] < len(matches)
+                and (plan is None or (folder.name, serial) not in plan.synthetic)):
             actual = matches[used[key]]
             used[key] += 1
         chosen = actual.get("chosen", -1)
         chosen = chosen if isinstance(chosen, int) else -1
-        if ledger is not None and kind in ("REWARD", "CARDREWARD"):
+        if plan is not None:
+            from journal_timeline import action_for
+            actual, chosen = action_for(plan, folder, serial, frame, kind, actual, chosen, backend.schema)
+            if (folder.name, serial) in plan.bindings:
+                automatic = False
+        elif ledger is not None and kind in ("REWARD", "CARDREWARD"):
             chosen = ledger.resolve(frame, folder.name, serial, chosen, backend.schema, vocab)
         yield serial, kind, automatic, frame, actual, chosen
 
@@ -789,6 +813,34 @@ def reward_previews(trace, schema):
             still_open.append((serial, state, opened))
         open_visits[key] = still_open
     return previews
+
+
+def seat_context(frame, schema, vocab, names, seat):
+    """Cards, potions and resources visible in one pre-action observation."""
+    context = {}
+    if seat is not None:
+        hand = frame.table(schema.Table.CARDS)
+        context["energy"] = int(seat[schema.SeatCol.ENERGY])
+        context["hand_count"] = int(seat[schema.SeatCol.HAND_COUNT])
+        context["potions"] = [
+            vocab_label(vocab, "potion", potion[schema.PotionCol.POTION_ID], names)
+            or "未识别的药水"
+            for potion in frame.table(schema.Table.POTIONS)
+            if potion[schema.PotionCol.ZONE] == schema.ItemZone.OWNED
+            and potion[schema.PotionCol.SEAT] == seat[schema.SeatCol.SEAT]
+        ]
+        try:
+            hand_zone = int(schema.Zone.HAND)
+            context["hand"] = [
+                (vocab_label(vocab, "card", card[schema.CardCol.CARD_ID], names) or
+                 f"卡牌 #{int(card[schema.CardCol.CARD_ID])}") +
+                ("+" if card[schema.CardCol.UPGRADE_LEVEL] else "")
+                for card in hand if int(card[schema.CardCol.ZONE]) == hand_zone
+                and card[schema.CardCol.SEAT] == seat[schema.SeatCol.SEAT]
+            ]
+        except AttributeError:
+            pass
+    return context
 
 
 def combat_inventory(frame, schema, vocab, names, seat):
@@ -965,13 +1017,23 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
         records = prepared or list(recorded_decisions(folder, entries, backend, logs, errors,
                                           ledger=ledger, vocab=ledger_vocab))
         previews = reward_previews([(serial, frame, chosen) for serial, _, _, frame, _, chosen in records], schema)
+        plan = getattr(ledger, "journal", None)
         flows = resolve_choices(records, schema,
                                 lambda before, picked, after: branch_waits(before, picked, after, backend, ledger_vocab),
-                                previews)
+                                previews, journal=plan, session=folder.name)
+        if plan is not None:
+            from journal_timeline import verify_results
+            verify_results(plan, records, flows, folder.name, schema, ledger_vocab)
         previous = -1
         pending_by_end = defaultdict(list)
         for pos, (serial, kind, automatic, frame, actual, chosen) in enumerate(records):
-            if kind == "MAP" and not automatic and chosen == -1:
+            blocked = plan is not None and (folder.name, serial) in plan.blocked
+            binding = plan.bindings.get((folder.name, serial)) if plan is not None else None
+            screen_kind = kind
+            if binding and binding[0]["kind"] == "POTION":
+                kind = "POTION"
+                flows.pop(serial, None)
+            if plan is None and kind == "MAP" and not automatic and chosen == -1:
                 # The full scan sees the next floor. A later per-floor scan can
                 # reuse only this confirmed action, keyed by session and serial.
                 key = (folder.name, serial)
@@ -998,10 +1060,11 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                 else:
                     origin["estimates"] = finish_scores(work)
             live = None
+            peek = automatic or (plan is not None and plan.frames[folder.name, serial].get("peek", False))
             try:
-                if hasattr(backend, "recorded_result"):
-                    live = backend.recorded_result(folder, frame, tracker, serial, previous, automatic, expected)
-                result = live or backend.evaluate(frame, payload, tracker, serial, previous, automatic, expected)
+                if hasattr(backend, "recorded_result") and (plan is None or (folder.name, serial) not in plan.synthetic):
+                    live = backend.recorded_result(folder, frame, tracker, serial, previous, peek, expected)
+                result = live or backend.evaluate(frame, payload, tracker, serial, previous, peek, expected)
             except Exception as exc:
                 result = {}
                 if len(errors) < 3:
@@ -1042,29 +1105,7 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     ))
                     if len(top) == 3:
                         break
-            context = {}
-            if seat is not None:
-                hand = frame.table(schema.Table.CARDS)
-                context["energy"] = int(seat[schema.SeatCol.ENERGY])
-                context["hand_count"] = int(seat[schema.SeatCol.HAND_COUNT])
-                context["potions"] = [
-                    vocab_label(vocab, "potion", potion[schema.PotionCol.POTION_ID], names)
-                    or "未识别的药水"
-                    for potion in frame.table(schema.Table.POTIONS)
-                    if potion[schema.PotionCol.ZONE] == schema.ItemZone.OWNED
-                    and potion[schema.PotionCol.SEAT] == seat[schema.SeatCol.SEAT]
-                ]
-                try:
-                    hand_zone = int(schema.Zone.HAND)
-                    context["hand"] = [
-                        (vocab_label(vocab, "card", card[schema.CardCol.CARD_ID], names) or
-                         f"卡牌 #{int(card[schema.CardCol.CARD_ID])}") +
-                        ("+" if card[schema.CardCol.UPGRADE_LEVEL] else "")
-                        for card in hand if int(card[schema.CardCol.ZONE]) == hand_zone
-                        and card[schema.CardCol.SEAT] == seat[schema.SeatCol.SEAT]
-                    ]
-                except AttributeError:
-                    pass
+            context = seat_context(frame, schema, vocab, names, seat)
             mark = {}
             if live:
                 mark["live_result"] = True
@@ -1101,6 +1142,11 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     if creature[schema.CreatureCol.KIND] == schema.CreatureKind.ENEMY
                 ))
             flow = flows.get(serial)
+            forced = (binding is not None and kind == "EVENT" and not blocked
+                      and flow is not None and flow.status == "completed"
+                      and forced_event(records, pos, flow.end, schema))
+            if forced:
+                mark["forced_continuation"] = True
             if flow is not None:
                 mark["choice_status"] = flow.status
                 if flow.end is not None:
@@ -1116,6 +1162,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                 choice = frame.table(schema.Table.ACTIONS)[chosen]
                 mark["decision_verb"] = schema.Verb(int(choice[schema.ActionCol.VERB])).name
                 chosen_label = translate_label(game_dir, actual.get("chosen_label")) or action_label(frame, chosen, schema, vocab, names)
+                if actual.get("_journal") and kind in ("CARDREWARD", "BUNDLE"):
+                    chosen_label = branch_label(frame, chosen, schema, vocab or ledger_vocab, names)
                 if game[schema.G.IN_COMBAT] and mark["decision_verb"] == "USE_POTION":
                     mark["used_potion"] = potion_action_name(frame, choice, schema, vocab, names) or "药水"
                 if kind == "SHOP":
@@ -1138,6 +1186,9 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                 chosen=chosen_label, gold=int(seat[schema.SeatCol.GOLD]) if seat is not None else None,
                 top=top, context=context, **mark,
             )
+            if kind == "POTION":
+                # The action can share an observation with the preceding purchase's result.
+                row["screen_kind"] = screen_kind
             if mark.get("ancient") and not automatic and vocab is not None and mark.get("decision_verb") == "CHOOSE_OPTION":
                 from event_branches import event_actions
                 from review_nodes import clean_choice
@@ -1153,7 +1204,7 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                          ai=index == row.get("ai_action"))
                     for index in card_reward_options(frame, schema)
                 ]
-            if kind == "MAP" and not automatic:
+            if kind == "MAP" and not automatic and not blocked:
                 choices = route_choices(frame, chosen, schema, vocab or getattr(backend, "vocab_obj", None))
                 if choices:
                     if actual.get("chosen", -1) == -1:
@@ -1174,7 +1225,7 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                             except (IndexError, KeyError, ValueError, RuntimeError) as exc:
                                 if len(errors) < 3:
                                     errors.append(f"有路线未完成估值（{type(exc).__name__}）。")
-            if (flow is not None and flow.status == "completed"
+            if (not blocked and not forced and flow is not None and flow.status == "completed"
                     and isinstance(backend, SpireNetBackend) and pwin is not None):
                 labels = {**prior_labels, chosen: row["chosen"]}
                 if kind == "BUNDLE" and vocab is not None:
@@ -1183,7 +1234,7 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     row["chosen"] = labels.get(chosen, row["chosen"])
                 pending_by_end[flow.end].append((frame, chosen, labels, row,
                                                  capture_branch_context(backend, tracker)))
-            if not automatic:
+            if not peek:
                 previous = chosen
             yield row, jobs
 
@@ -1208,7 +1259,7 @@ def visible_steps(rows):
     return [r for r in rows if r.get("observation") != "relic_counter"]
 
 
-def review_path(rows):
+def review_path(rows, *, journal=None):
     """Discard superseded actions only when a new session proves a rollback."""
     retained = []
     restarted = []
@@ -1218,7 +1269,7 @@ def review_path(rows):
         continuity = session
         if first.get("reloaded") and retained:
             continuity = retained[-1]["continuity"]
-        if retained:
+        if retained and journal is None:
             previous = retained[-1]
             fingerprint = first.get("state_fingerprint")
             if not first["combat"] and first["step"] == 1 and fingerprint:
@@ -1272,36 +1323,16 @@ def review_path(rows):
 
 
 def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None, progress=print):
-    run = read_json(run_path)
-    history = historic_floors(run, game_choice_titles(mod.parent.parent) if mod else None)
-    player = next(iter(run.get("players") or []), {})
-    name = char_key(player.get("character"))
-    sessions = sessions_override if sessions_override is not None else find_sessions(run, run_path, advisor / "frames")
-    warnings = []
-    rows = []
-    ledger = reward_actions.load(OUTPUT / "reward-actions.jsonl", run)
-    backend = None
-    if sessions:
-        try:
-            backend = SpireNetBackend(mod, advisor / "models")
-            ledger_vocab = None
-            try:
-                from spire.vocab import Vocab
-                ledger_vocab = Vocab.load(backend.mod / "vocab/vocab.json")
-            except Exception:
-                pass
-            rows, warnings = process_frames(sessions, backend, advisor, name, progress,
-                                            ledger=ledger, ledger_vocab=ledger_vocab)
-        except Exception as exc:
-            warnings.append(f"录制存在，无法启动分析后端（{type(exc).__name__}: {exc}）。")
-    else:
-        warnings.append("这局没有匹配的决策录制。")
-    import combat_steps
-    combat_log = combat_steps.load_ledger(run, warnings)
-    rows = combat_steps.complete(run, rows, warnings, mod, advisor, sessions, name, progress,
-                                 backend=backend, ledger=combat_log)
-    return assemble_report(run, run_path, history, sessions, rows, warnings,
-                           ledger.labels(game_choice_titles(mod.parent.parent) if mod else {}), combat_log=combat_log)
+    import progressive
+    return progressive.analyze(run_path, mod, lambda report: None, lambda: (None, None), progress,
+                               advisor=advisor, sessions_override=sessions_override)
+
+
+def complete_alternatives(point):
+    """Count outer operations only. Card targets belong to their parent."""
+    options = point.get("choice_results") or ()
+    return (not point.get("replay_status") and len(options) >= 2
+            and all(probability(option.get("win")) is not None for option in options))
 
 
 def alternative_warning(points, finished_sources=None):
@@ -1313,8 +1344,7 @@ def alternative_warning(points, finished_sources=None):
         source = point["review_source"]
         if finished_sources is not None and source not in finished_sources:
             continue
-        choices = point["choice_results"]
-        if point.get("replay_status") or (len(choices) > 1 and any(c.get("win") is None for c in choices)):
+        if not complete_alternatives(point):
             failures[source] = point["floor"]
     if failures:
         return (f"{len(failures)} 个选择的备选估值不完整，最早在第 {min(failures.values())} 层。"
@@ -1322,7 +1352,7 @@ def alternative_warning(points, finished_sources=None):
     return ""
 
 
-def _settle_death(visible, attempt):
+def _settle_combat(visible, attempt):
     """Bind the terminal outcome after rollback, without fabricating an Advisor decision."""
     if not attempt or not visible or not attempt["actions"]:
         return None
@@ -1330,7 +1360,7 @@ def _settle_death(visible, attempt):
     hand = tail
     # A recorded zero-HP boundary may already follow the last committed action.
     if not tail["combat"]:
-        if len(visible) < 2 or tail["floor"] != attempt["floor"] or tail["hp"] != 0:
+        if end["won"] or len(visible) < 2 or tail["floor"] != attempt["floor"] or tail["hp"] != 0:
             return None
         hand = visible[-2]
         if tail["session"] != hand["session"] or tail["won"] != hand["won"]:
@@ -1339,51 +1369,63 @@ def _settle_death(visible, attempt):
             or hand.get("combat_attempt") != attempt["attempt"]
             or hand.get("combat_seq") != len(attempt["actions"])):
         return None
-    # A known defeat does not make an unverified or missing last input comparable.
+    # A known outcome does not make an unverified or missing last input comparable.
     if (hand.get("chosen") and not hand.get("incomplete_group") and hand.get("pwin") is not None
             and action.get("seq") == hand["combat_seq"] and action.get("attempt") == attempt["attempt"]
             and hand["session"] == action.get("session") == end.get("session")
             and end.get("serial") is not None and end["serial"] in (action.get("serial"), tail.get("serial"))):
-        hand.update(action_after_hp=0, action_after_pwin=0.0)
-    return hand["id"]
+        hand.update(action_after_hp=end["hp"], action_after_pwin=float(end["won"]))
+    return dict(id=hand["id"], hp=end["hp"], won=end["won"])
 
 
-def _logged_fight(attempts, encounters, death):
+def _logged_fight(attempts, encounters, terminal):
     """A fight can end before the player has any input. Keep it out of the decision list."""
     att = combat_actions.final_attempt(attempts)
     fl = att["floor"]
     names = encounters.get(fl, [])
     name = names[0] if names else f"第 {fl} 层战斗"
-    label = f"战斗 · {name}" + (" · 死亡" if att is death else "")
-    win = 0.0 if att is death else None
+    label = f"战斗 · {name}"
+    win = None
+    if att is terminal:
+        label += " · 通关" if att["won"] else " · 死亡"
+        win = float(att["won"])
+    hp = (att.get("end") or {}).get("hp")
     source = f"combat-ledger-{fl}"
     return {
-        "id": source, "floor": fl, "stage": label if att is death else name, "review_label": label,
+        "id": source, "floor": fl, "stage": label if att is terminal else name, "review_label": label, "hp": hp,
         "encounter": name, "review_kind": "fight", "review_category": "fight", "review_source": source,
         "combat": True, "round": max((int(a.get("round") or 0) for a in att["actions"]), default=1),
         "won": int(att["won"]), "continuity": "", "model": "", "pwin": win, "reloaded": len(attempts) > 1,
         "battle": {
             "id": source, "floor": fl, "start_hp": att["begin"].get("hp"),
-            "actual": (att.get("end") or {}).get("hp"), "actual_win": win, "potions_used": [],
+            "actual": hp, "actual_win": win, "potions_used": [],
         },
         "choice_results": [], "effects": [], "shop_purchases": [],
     }
 
 
 def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log=(), *,
-                    finished_sources=None, combat_log=None):
+                    finished_sources=None, combat_log=None, journal=None):
     from review_nodes import timeline as review_timeline
 
     warnings = list(warnings)
     if combat_log is None:
         import combat_steps
         combat_log = combat_steps.load_ledger(run, warnings)
+    terminal = combat_actions.confirmed_death(run, combat_log)
+    if run.get("win") is True:
+        terminal = journal.victory if journal is not None else combat_actions.confirmed_victory(run, combat_log)
+        if terminal and journal is None:
+            # Direct reports can also include reward observations after the final hand.
+            last = next((i for i in reversed(range(len(rows))) if rows[i]["combat"]), None)
+            if last is not None and rows[last].get("combat_attempt") == terminal["attempt"]:
+                rows = rows[:last + 1]
     rows = [dict(row) for row in rows]
     player = next(iter(run.get("players") or []), {})
     name = char_key(player.get("character"))
     if rows and rows[0]["floor"] > 1:
         warnings.append(f"最早可用的录制在第 {rows[0]['floor']} 层。")
-    rows, restarted = review_path(rows)
+    rows, restarted = review_path(rows, journal=journal)
     # Report missing choice results only after rollback has selected the final
     # path. Abandoned choices and preserved result-only boundaries are not errors.
     for row in rows:
@@ -1397,18 +1439,17 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
         if row["combat"] and len(names) == 1:
             row["encounter"] = names[0]
     visible = visible_steps(rows)
-    death = combat_actions.confirmed_death(run, combat_log)
-    death_id = _settle_death(visible, death)
-    points, battles = review_timeline(visible, history, death_id=death_id)
+    outcome = _settle_combat(visible, terminal)
+    points, battles = review_timeline(visible, history, outcome=outcome)
     if not points and combat_log:
-        points = [_logged_fight(attempts, encounters, death)
+        points = [_logged_fight(attempts, encounters, terminal)
                   for _, attempts in sorted(combat_log.items()) if attempts]
         battles = [p["battle"] for p in points]
         if "这局没有匹配的决策录制。" in warnings:
             warnings.remove("这局没有匹配的决策录制。")
         warnings.insert(0, f"未开启 Advisor 静默录制，已从战斗录制载入 {len(points)} 场战斗（可直接运行模型重打与逐回合分歧分析）。")
-    elif death and not death["actions"] and not any(b["floor"] == death["floor"] for b in battles):
-        point = _logged_fight(combat_log[death["floor"]], encounters, death)
+    elif terminal and not terminal["actions"] and not any(b["floor"] == terminal["floor"] for b in battles):
+        point = _logged_fight(combat_log[terminal["floor"]], encounters, terminal)
         points.append(point)
         battles.append(point["battle"])
     for row in (*points, *rows):

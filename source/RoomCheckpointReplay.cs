@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MegaCrit.Sts2.Core.Entities.Relics;
@@ -8,6 +9,7 @@ using SpireReview.Protocol;
 using SpireHost.Driver;
 using SpireHost.Obs;
 using SpireHost.Obs.Encoding;
+using SpireHost.Obs.Schema;
 
 namespace SpireHost.Search;
 
@@ -29,6 +31,8 @@ public static class RoomCheckpointReplay
                 var source = data.GetProperty("save").GetString()!;
                 melted.Disabled = data.GetProperty("disabledMelted").Deserialize<MeltedSlot[]>()!;
                 var counters = data.GetProperty("counterStates").Deserialize<CounterState[]>()!;
+                var page = data.TryGetProperty("pageNumber", out var number)
+                    ? number.Deserialize<PageNumber>() : null;
                 var prefix = data.GetProperty("actions").EnumerateArray().Select(item => item.GetInt32()).ToArray();
                 var fork = data.GetProperty("fork").GetInt32();
                 var seed = data.GetProperty("seed").GetUInt64();
@@ -39,14 +43,41 @@ public static class RoomCheckpointReplay
                 byte[]? frame = null;
                 RelicEvidence? evidence = null;
                 string? error = null;
+                void Encode(Decision decision)
+                {
+                    if (step != 0 || page is null)
+                    {
+                        encoder.EncodeDecision(decision, 1, step, 0);
+                        return;
+                    }
+                    // PageVars is the rendered description. Never write to the
+                    // event model, an option, or the state seen by the game.
+                    if (decision.Kind != DecisionKind.Event || decision.Context is not EventContext ec ||
+                        ec.Finished || ec.EventId != page.eventId || ec.PageKey != page.pageKey ||
+                        ec.Options.Count < 2 || ec.Options.Any(b => b.Vars.Any(v => v.Key == page.key)) ||
+                        ec.PageVars.Count(v => v.Key == page.key) != 1 ||
+                        RelicEvidence.Capture(decision.Episode.Run.Players.Single())?.digest != page.digest)
+                        throw new InvalidDataException("Unverified event description at room entry.");
+                    int index = ec.PageVars.FindIndex(v => v.Key == page.key);
+                    var original = ec.PageVars[index];
+                    try
+                    {
+                        ec.PageVars[index] = new(original.Key, page.value);
+                        encoder.EncodeDecision(decision, 1, step, 0);
+                    }
+                    finally { ec.PageVars[index] = original; }
+                    var body = encoder.Payload[(SchemaV1.HeaderLen * 4)..];
+                    if (Convert.ToHexString(SHA256.HashData(body)) != page.bodySha)
+                        throw new InvalidDataException("Event opening differs from the recorded observation.");
+                }
                 var policy = new ReplayPolicy(decision =>
                 {
-                    // The saved counter and the transient activation indicator are
-                    // distinct. Restore only the observed room entry, before any
+                    // A transient status can also be absent on a relic with no
+                    // displayed counter. Restore only the room entry, before any
                     // actions or forks. Later changes belong to the game itself.
                     if (step == 0 && counters.Length != 0)
                         RestoreCounters(decision, counters);
-                    encoder.EncodeDecision(decision, 1, step, 0);
+                    Encode(decision);
                     if (step == prefix.Length)
                     {
                         frame = encoder.Payload.ToArray();
@@ -61,7 +92,7 @@ public static class RoomCheckpointReplay
                             ? decision.Episode.Run.Players[0] : null;
                         var relicsBefore = player is null ? null : RelicEvidence.Capture(player);
                         Resampler.Rerandomise(decision.Episode, encoder, seed, PileOrder.Canonical, resampleMacroState: true);
-                        encoder.EncodeDecision(decision, 1, step, 0);
+                        Encode(decision);
                         var relicsAfter = player is null ? null : RelicEvidence.Capture(player);
                         if (!SearchExtension.SameFrame(encoder.Payload, before) ||
                             (player is not null && (relicsBefore is null || relicsBefore.digest != relicsAfter?.digest)))
@@ -107,6 +138,8 @@ public static class RoomCheckpointReplay
 
     private sealed record MeltedSlot(int pos, string id);
 
+    private sealed record PageNumber(string eventId, string pageKey, string key, int value, string digest, string bodySha);
+
     private sealed record CounterState(int pos, string id, int counter, string was, string status, string digest);
 
     private static void RestoreCounters(Decision decision, CounterState[] states)
@@ -114,18 +147,21 @@ public static class RoomCheckpointReplay
         var player = decision.Episode.Run.Players.Single();
         var evidence = RelicEvidence.Capture(player)
             ?? throw new InvalidDataException("Missing relic evidence at room entry.");
+        if (states.Select(state => state.pos).Distinct().Count() != states.Length)
+            throw new InvalidDataException("Duplicate relic status at room entry.");
         foreach (var state in states)
         {
             if (state.digest != evidence.digest || (uint)state.pos >= (uint)evidence.ids.Length ||
-                state.id != evidence.ids[state.pos] || state.counter < 0 || state.counter != evidence.counters[state.pos])
+                state.id != evidence.ids[state.pos] || state.counter != evidence.counters[state.pos])
                 throw new InvalidDataException("Relic counter does not match the checkpoint.");
             var relic = player.Relics[state.pos];
-            if (relic.IsMelted || relic.Status.ToString() != state.was)
+            if (relic.IsMelted || relic.IsUsedUp || relic.Status.ToString() != state.was)
                 throw new InvalidDataException("Unexpected relic state at room entry.");
-            relic.Status = (relic.Status, state.status) switch
+            relic.Status = (relic.Status, state.status, state.counter) switch
             {
-                (RelicStatus.Active, nameof(RelicStatus.Normal)) => RelicStatus.Normal,
-                (RelicStatus.Normal, nameof(RelicStatus.Active)) => RelicStatus.Active,
+                (RelicStatus.Active, nameof(RelicStatus.Normal), >= 0) => RelicStatus.Normal,
+                (RelicStatus.Normal, nameof(RelicStatus.Active), >= 0) => RelicStatus.Active,
+                (RelicStatus.Normal, nameof(RelicStatus.Disabled), -1) when !relic.ShowCounter => RelicStatus.Disabled,
                 _ => throw new InvalidDataException("Invalid relic activation change.")
             };
         }
@@ -140,14 +176,7 @@ public static class RoomCheckpointReplay
 
         public void OnRunSetUp(RunContext ctx)
         {
-            foreach (var relic in ctx.LocalPlayer.Relics)
-            {
-                // LavaRock.HasTriggered is persisted in .save, but its setter in STS2 v0.115.0
-                // does not restore RelicStatus.Disabled after deserialization.
-                if (relic is MegaCrit.Sts2.Core.Models.Relics.LavaRock { HasTriggered: true } &&
-                    relic.Status == RelicStatus.Normal)
-                    relic.Status = RelicStatus.Disabled;
-            }
+            RelicEvidence.RestoreAfterLoad(ctx.LocalPlayer, static (relic, status) => relic.Status = status);
             foreach (var slot in Disabled)
             {
                 var relic = ctx.LocalPlayer.Relics[slot.pos];

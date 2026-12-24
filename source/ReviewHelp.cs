@@ -11,7 +11,8 @@ internal static class ReviewHelp
     };
 
     internal enum Illustration { None, AiWeight, ChoiceLoss, Legend }
-    internal sealed record HelpItem(string Question, string Answer, Illustration Example = Illustration.None);
+    internal sealed record HelpItem(string Question, string Answer, Illustration Example = Illustration.None,
+        string? Note = null, string? AfterNote = null);
 
     public static readonly HelpItem[] Questions =
     {
@@ -36,6 +37,13 @@ internal static class ReviewHelp
             "「AI 决策」根据你在本回合开始时的实战状态和手牌，独立模拟这一回合的打法。\n\n" +
             "「AI 托管」从你指定的回合开始接管战斗，直到战斗结束。这里展示的是 AI 在当前回合的打法。\n\n" +
             "例如，在右侧选择「从 T1 起」重打，AI 就会接管整场战斗。查看第 3 回合时，「AI 决策」依据的是你打完前两回合后的局面，「AI 托管」依据的则是 AI 自己打完前两回合后的局面。"),
+        new("运气、决策和战斗是怎么评分的？",
+            "运气　50 分为中性。战斗、翻牌、事件和商店的胜率变化与各自基准比较。\n" +
+            "随机结果按实际胜率与预期胜率的差值计分。\n\n" +
+            "决策　将你的选择与当前局面下预计胜率最高的选项比较。胜率损失越小，得分越高。",
+            Note: "* 得分高于 AI，表示按预计胜率衡量，你本局的选择整体优于 AI 一选，但不能 100% 证明你的决策水平更高。\n" +
+                  "已有少量证据表明，预计胜率更高的选项，实际表现可能劣于预计胜率较低的 AI 一选。",
+            AfterNote: "战斗　以 AI 战斗结果为 100 分基准，逐场比较双方的通关率损失。超过 100 分表示整体优于 AI。"),
         new("为什么有些选项模拟 4 次，有些模拟 32 次？",
             "每个选项首先模拟 4 次。如果各自的模拟过程和结果始终一致，就会提前结束。\n\n" +
             "如果出现波动，则根据选项之间的差距和波动程度，逐步增加模拟次数。\n\n" +
@@ -43,8 +51,9 @@ internal static class ReviewHelp
             "结果越稳定，越容易判断细微的胜率差距。结果波动越大，判断优劣所需的胜率差距也就越大。"),
         new("分析速度太慢怎么办？",
             "1. 加快分析速度\n" +
-            "点击右上角的齿轮图标，进入「复算设置」，开启「并行计算」，可以缩短分析时间。该设置从下次分析起生效，会占用更多 CPU 和内存。" +
-            "我们会持续努力改进计算速度。\n\n" +
+            "不开加速，复盘一局约需 3～5 分钟，每项加速可将对应部分的分析时间缩短约 1 分钟。\n" +
+            "点击右上角齿轮进入「设置」。「整局复盘加速」同时分析两个楼层，从下次分析起生效。" +
+            "「战斗复盘加速」让 0.15 录制同时分析两场战斗。内存不足或 CPU 持续繁忙时，本次改为逐场分析。两项可以分别开启。\n\n" +
             "2. 切换到其他对局\n" +
             "如果想优先分析其他对局，无需等待当前分析完成。在左侧列表选中目标对局，点击左下角的「改为分析这局」，即可停止当前分析并开始分析所选对局。"),
         new("什么是「暂无法确定优劣」和「保守」？",

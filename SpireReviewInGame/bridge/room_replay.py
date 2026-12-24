@@ -18,8 +18,9 @@ from threading import Thread
 
 import review
 import single_target
+from choice_flow import menu_phase
 
-REVISION = 26
+REVISION = 42
 SAMPLE_BATCHES = (4, 8, 16, 32)
 ENGINE = review.HERE.parent / "replay-engine"
 DEATH = object()  # distinct from a model estimate of 0 and a failed draw (None)
@@ -173,12 +174,12 @@ def consistent_gold_gain(deltas, samples):
     return gain if gain is not None and gain > 0 else None
 
 
-def archive_for(run):
+def archive_for(run, *, root=None):
     seed, started = run.get("seed"), run.get("start_time")
     if not isinstance(seed, str) or not isinstance(started, int):
         return None
     key = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16].upper()
-    directory = review.OUTPUT / "checkpoints" / f"{started}-{key}"
+    directory = (root if root is not None else review.OUTPUT) / "checkpoints" / f"{started}-{key}"
     return directory if directory.is_dir() else None
 
 
@@ -231,11 +232,11 @@ class ReplayProcess:
         for line in stream:
             buffer.append(line.strip()[:300])
 
-    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=()):
+    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=(), page_number=None):
         if self.failed:
             raise RuntimeError("房间重放进程已停止")
         command = dict(save=str(file), actions=actions, flags=flags & 0xFFFFFFFF, fork=fork, seed=seed,
-                       disabledMelted=disabled_melted, counterStates=counter_states)
+                       disabledMelted=disabled_melted, counterStates=counter_states, pageNumber=page_number)
         try:
             if self.process is None:
                 self._start()
@@ -365,11 +366,50 @@ def exact_public_match(frame, recorded, schema):
     return frame.payload[schema.GLOBAL_OFFSET:] == recorded.payload[schema.GLOBAL_OFFSET:]
 
 
+def _committed_redraw(frame, trace, position, schema, journal, session):
+    """Advance the replay cursor only. Keep every observation in the model history."""
+    if (journal is None or trace[position][2] != -1 or frame.gvals[schema.G.IN_COMBAT]
+            or frame.kind == schema.Kind.REWARD):
+        return position
+    act, floor = frame.gvals[schema.G.ACT_INDEX], frame.gvals[schema.G.TOTAL_FLOOR]
+    first = previous = None
+    for i in range(position, len(trace)):
+        serial, recorded, action = trace[i]
+        key = session, serial
+        meta = journal.frames.get(key)
+        if (not meta or key in journal.synthetic or key in journal.blocked or key in journal.children
+                or key in journal.conflicts or (meta.get("act"), meta.get("floor")) != (act, floor)
+                or not journal.active(meta) or not exact_public_match(frame, recorded, schema)):
+            break
+        if first is None:
+            first = meta
+        elif (meta["stream"] != first["stream"] or meta.get("prev_action") != -1
+              or meta["_order"] <= previous["_order"]
+              or any(e["type"] != "save" for e in journal.events[previous["_order"] + 1:meta["_order"]])):
+            break
+        previous = meta
+        if key in journal.bindings:
+            event, picked = journal.bindings[key]
+            # A receipt may be written after its child menus. Check input cursors
+            # as well as the persisted events between these two observations.
+            if ((event["stream"], event["act"], event["floor"]) == (first["stream"], act, floor)
+                    and event["_capture"] == meta["_order"]
+                    and 0 <= action == picked < frame.n_actions
+                    and not any(first["_order"] <= e["_capture"] <= event["_capture"]
+                                and e["_order"] != event["_order"] for e in journal.actions)):
+                return i
+            break
+        if action != -1:
+            break
+    return position
+
+
 @dataclass(frozen=True)
 class ReplayStart:
     path: Path
     disabled_melted: tuple
     counter_states: tuple = ()
+    page_number: dict | None = None
 
 
 def room_entry(initial, trace, schema):
@@ -379,17 +419,90 @@ def room_entry(initial, trace, schema):
                  and f.kind == initial.kind), None)
 
 
-def counter_activation_states(initial, entry, schema, vocab):
-    """Restore runtime indicators omitted by saves, only on otherwise identical entries."""
+def _shared_numbers(entry, s):
+    """Candidate description numbers appear once on every button. The host
+    must separately prove ownership by PageVars, never a button's own Vars."""
+    o, v = s.OptionCol, s.VarCol
+    options = entry.table(s.Table.OPTIONS)
+    if len(options) < 2 or any(r[o.KIND] != s.OptionKind.EVENT_OPTION or r[o.SEAT] != 0 for r in options):
+        return
+    groups = defaultdict(list)
+    for index, row in enumerate(entry.table(s.Table.VARS)):
+        if row[v.OWNER_TABLE] == s.Table.OPTIONS:
+            groups[int(row[v.VAR_ID])].append((index, row))
+    for token, rows in groups.items():
+        if token <= 1 or len(rows) != len(options):
+            continue
+        value = int(rows[0][1][v.SHOWN])
+        if all(row[v.OWNER_ROW] == i and row[v.TARGET_ROW] == -1 and row[v.FLAGS] == s.VarFlag.LOCSTRING
+               and row[v.SHOWN] == row[v.BASE] == row[v.ENCHANTED] == value
+               and opt[o.VAR_OFF] <= index < opt[o.VAR_OFF] + opt[o.VAR_CNT]
+               for i, (opt, (index, row)) in enumerate(zip(options, rows))):
+            yield token, value, [index for index, _ in rows]
+
+
+def event_page_number(initial, entry, schema, vocab, reload_entry, *, counter_states=()):
+    """Require two independent loads that differ only in one printed number."""
+    from branch_frames import pack
+    s, v = schema, schema.VarCol
+    digest = getattr(entry, "relic_digest", None)
+    if (not digest or entry.kind != s.Kind.EVENT or entry.gvals[s.G.N_SEATS] != 1
+            or entry.gvals[s.G.IN_COMBAT] or entry.gvals[s.G.EVENT_ID] <= 1
+            or entry.gvals[s.G.EVENT_PAGE_KEY] <= 1):
+        return None
+    body = entry.payload[s.GLOBAL_OFFSET:]
+
+    def printed(frame, indices, value):
+        if (getattr(frame, "relic_digest", None) != digest or frame.kind != entry.kind
+                or frame.vocab_hash != entry.vocab_hash or frame.catalog_hash != entry.catalog_hash):
+            return None
+        table = frame.table(s.Table.VARS)
+        if table.shape != entry.table(s.Table.VARS).shape:
+            return None
+        values = table[indices, v.SHOWN:v.ENCHANTED + 1]
+        if not (values == values[0, 0]).all():
+            return None
+        # Test a copy only. Compare all remaining bytes, including trailers.
+        # Both loads must exhibit the same independently eligible status changes.
+        if counter_states and _counter_candidates(frame, entry, s, vocab) != counter_states:
+            return None
+        tables = _comparison_tables(frame, entry, s, counter_states)
+        tables[s.Table.VARS] = table.copy()
+        tables[s.Table.VARS][indices, v.SHOWN:v.ENCHANTED + 1] = value
+        if pack(frame, tables)[s.GLOBAL_OFFSET:] == body:
+            return int(values[0, 0])
+        return None
+
+    for token, value, indices in _shared_numbers(entry, s):
+        first = printed(initial, indices, value)
+        if first is None:
+            continue
+        # Even the first load can coincide with the recording by chance.
+        second = printed(reload_entry(), indices, value)
+        if second == first and first != value:
+            second = printed(reload_entry(), indices, value)
+        if second is not None and first != second:
+            return dict(eventId=vocab.name("event", int(entry.gvals[s.G.EVENT_ID])),
+                        pageKey=vocab.name("event_page", int(entry.gvals[s.G.EVENT_PAGE_KEY])),
+                        key=vocab.name("var_name", token), value=value, digest=digest,
+                        bodySha=hashlib.sha256(body).hexdigest().upper())
+    return None
+
+
+def _counter_candidates(initial, entry, schema, vocab):
+    """Identify allowed transitions. Callers still have to compare the entire entry."""
     digest = getattr(initial, "relic_digest", None)
     if (not digest or digest != getattr(entry, "relic_digest", None)
             or initial.vocab_hash != entry.vocab_hash or initial.catalog_hash != entry.catalog_hash
             or initial.kind != entry.kind
-            or initial.gvals[schema.G.IN_COMBAT]):
+            or initial.gvals[schema.G.IN_COMBAT] or initial.gvals[schema.G.N_SEATS] != 1):
         return ()
     col = schema.RelicCol
     rows, observed = initial.table(schema.Table.RELICS), entry.table(schema.Table.RELICS)
     if rows.shape != observed.shape:
+        return ()
+    positions = [int(row[col.POS]) for row in rows if row[col.ZONE] == schema.ItemZone.OWNED]
+    if sorted(positions) != list(range(len(positions))):
         return ()
     states = []
     for row, recorded in zip(rows, observed):
@@ -397,22 +510,37 @@ def counter_activation_states(initial, entry, schema, vocab):
             continue
         was = vocab.name("enum:RelicStatus", int(row[col.STATUS]))
         status = vocab.name("enum:RelicStatus", int(recorded[col.STATUS]))
-        if (row[col.ZONE] != schema.ItemZone.OWNED
+        counter = int(row[col.COUNTER])
+        activation = counter >= 0 and {was, status} == {"Normal", "Active"}
+        disabled = counter == -1 and was == "Normal" and status == "Disabled"
+        if (row[col.ZONE] != schema.ItemZone.OWNED or row[col.SEAT] != 0
                 or int(row[col.FLAGS]) & (schema.RelicFlag.MELTED | schema.RelicFlag.USED_UP)
-                or row[col.COUNTER] < 0 or {was, status} != {"Normal", "Active"}):
+                or not (activation or disabled)):
             return ()
         states.append(dict(pos=int(row[col.POS]), id=vocab.name("relic", int(row[col.RELIC_ID])),
-                           counter=int(row[col.COUNTER]), was=was, status=status, digest=digest))
+                           counter=counter, was=was, status=status, digest=digest))
+    return tuple(states)
+
+
+def _comparison_tables(frame, entry, s, states):
+    tables = {k: frame.table(k) for k in s.Table}
+    if states:
+        rows = tables[s.Table.RELICS] = tables[s.Table.RELICS].copy()
+        rows[:, s.RelicCol.STATUS] = entry.table(s.Table.RELICS)[:, s.RelicCol.STATUS]
+    return tables
+
+
+def counter_activation_states(initial, entry, schema, vocab):
+    """Restore runtime indicators omitted by saves, only on otherwise identical entries."""
+    states = _counter_candidates(initial, entry, schema, vocab)
     if not states:
         return ()
     # Comparison only. The host must reproduce the entire recorded frame itself.
     from branch_frames import pack
-    tables = {k: initial.table(k) for k in schema.Table}
-    tables[schema.Table.RELICS] = rows.copy()
-    tables[schema.Table.RELICS][:, col.STATUS] = observed[:, col.STATUS]
+    tables = _comparison_tables(initial, entry, schema, states)
     if pack(initial, tables)[schema.GLOBAL_OFFSET:] != entry.payload[schema.GLOBAL_OFFSET:]:
         return ()
-    return tuple(states)
+    return states
 
 
 def disabled_melted_slots(initial, trace, schema, vocab):
@@ -458,7 +586,7 @@ class RoomReplay:
         self.check_cancelled()
         start = file if isinstance(file, ReplayStart) else ReplayStart(file, ())
         payload = self.client.request(start.path, actions, int(backend.engine.model.reset_flags), fork, seed,
-                                      start.disabled_melted, start.counter_states)
+                                      start.disabled_melted, start.counter_states, start.page_number)
         self.check_cancelled()
         if payload is DEATH:
             return DEATH if 0 <= fork < len(actions) else None
@@ -475,18 +603,29 @@ class RoomReplay:
                                                                ledger=self.ledger, vocab=backend.vocab())]
         return self.floors[key]
 
+    @staticmethod
+    def _segment(trace, end, start=None):
+        # Restored observations have their own serials. Only list order encodes time.
+        ids = {entry[0]: i for i, entry in enumerate(trace)}
+        if end not in ids or start is not None and start not in ids:
+            return []
+        return trace[ids.get(start, -1) + 1:ids[end] + 1]
+
     def _locate(self, backend, target, observed, folder, entries, logs):
         s = backend.schema
         floor = int(target.gvals[s.G.TOTAL_FLOOR])
         act, room = int(target.gvals[s.G.ACT_INDEX]) + 1, int(target.gvals[s.G.ACT_FLOOR])
-        trace = [entry for entry in self._trace(backend, folder, entries, logs, floor) if entry[0] <= observed["serial"]]
+        trace = self._segment(self._trace(backend, folder, entries, logs, floor), observed["serial"])
         if not trace or trace[-1][0] != observed["serial"]:
             return None
         keys = trace_keys(trace, s)
         reward = observed["kind"] == "CARDREWARD"
         # The game exposes both zero- and one-based room counters at different boundaries.
         files = [file for index in (room, room + 1, room - 1) for file in self.checkpoints[act, index]]
-        files.sort(key=lambda file: (reward != ("-finished-room-" in file.name), file.name))
+        journal = getattr(self.ledger, "journal", None)
+        if journal is not None:
+            files = journal.checkpoints(files, (folder.name, observed["serial"]))
+        files.sort(key=lambda file: reward != ("-finished-room-" in file.name))
         for path in files:
             file = path
             initial = self._native(backend, file, [])
@@ -500,19 +639,32 @@ class RoomReplay:
                 if initial is None:
                     continue
             entry = room_entry(initial, trace, s)
-            counters = counter_activation_states(initial, entry, s, backend.vocab())
-            if counters:
-                file = ReplayStart(path, slots, counters)
+            number = None
+            counters = ()
+            if initial.kind == s.Kind.EVENT and entry is not None and journal is not None:
+                sn = next(sn for sn, frame, _ in trace if frame is entry)
+                key = folder.name, sn
+                if key in journal.frames and key not in journal.synthetic:
+                    counters = _counter_candidates(initial, entry, s, backend.vocab())
+                    number = event_page_number(initial, entry, s, backend.vocab(),
+                                               lambda: self._native(backend, file, []), counter_states=counters)
+                    if number and number["bodySha"] != journal.frames[key].get("bodySha"):
+                        continue
+            if not number:
+                counters = counter_activation_states(initial, entry, s, backend.vocab())
+            if counters or number:
+                file = ReplayStart(path, slots, counters, number)
                 initial = self._native(backend, file, [])
                 if initial is None or not exact_public_match(initial, entry, s):
                     continue
-            reached = self._follow_trace(backend, file, [], initial, trace, keys, target=target)
+            reached = self._follow_trace(backend, file, [], initial, trace, keys, target=target, session=folder.name)
             if reached is not None and exact_public_match(reached[0], target, s):
                 return file, reached[1]
         return None
 
-    def _follow_trace(self, backend, file, prefix, current, trace, keys, target=None):
+    def _follow_trace(self, backend, file, prefix, current, trace, keys, target=None, *, session=None):
         s = backend.schema
+        journal = getattr(self.ledger, "journal", None)
         returns = review.reward_return_visits(trace, s)
         if target is not None and exact_public_match(current, target, s):
             return current, prefix
@@ -522,7 +674,15 @@ class RoomReplay:
             return None
         while position < len(keys) - 1:
             action = trace[position][2]
-            options = [action] if 0 <= action < current.n_actions else range(current.n_actions)
+            if 0 <= action < current.n_actions:
+                options = [action]
+            elif journal is not None and current.n_actions > 1:
+                # An uncommitted overlay can close. Never discover a purchase or
+                # another player decision by enumerating counterfactual branches.
+                options = [i for i, row in enumerate(current.table(s.Table.ACTIONS))
+                           if row[s.ActionCol.VERB] in (s.Verb.CANCEL, s.Verb.PROCEED)]
+            else:
+                options = range(current.n_actions)
             matches = []
             for index in options:
                 frame = self._native(backend, file, [*prefix, index])
@@ -538,6 +698,7 @@ class RoomReplay:
             current = frame
             if target is not None and exact_public_match(current, target, s):
                 return current, prefix
+            position = _committed_redraw(current, trace, position, s, journal, session)
         return current, prefix
 
     def choices(self, backend, pending, following, session, serial, expected, folder, entries, logs):
@@ -549,8 +710,8 @@ class RoomReplay:
         if picked not in legal:
             return []
         if len(legal) < 2 and not any(
-                observed["serial"] < sn < serial and single_target.options(f, s)
-                for sn, f, _ in self._trace(backend, folder, entries, logs, observed["floor"])):
+                single_target.options(f, s) for _, f, _ in self._segment(
+                    self._trace(backend, folder, entries, logs, observed["floor"]), serial, observed["serial"])[:-1]):
             return []
         observed["alternatives_blocked"] = True
         if not getattr(before, "relic_digest", None):
@@ -633,7 +794,7 @@ class RoomReplay:
                     rounds += 1
                     observed["replay_status"] = f"正在比较预计胜率 · 第 {rounds} 组"
                 return self._score_branch(backend, file, prefix, index, seed, following, key, serial,
-                                          expected, observed["model"], cache, record_result, inspect_menu)
+                                          expected, observed["model"], cache, before, record_result, inspect_menu)
 
             plans = {}
 
@@ -669,7 +830,7 @@ class RoomReplay:
                 size = len(plans[index, index in varied][3])
                 observed["replay_status"] = f"正在比较 {size} 个单张目标"
                 return self._score_branch(backend, file, [*prefix, index], card, seed, following,
-                                          key, serial, expected, observed["model"], cache,
+                                          key, serial, expected, observed["model"], cache, before,
                                           completing_target=True, fork_at=None if conditional else len(prefix))
 
             status, scores, details = yield from staged_estimates(
@@ -705,8 +866,8 @@ class RoomReplay:
 
     def _reach_recorded_result(self, backend, file, prefix, following, folder, entries, logs, observed, serial):
         schema = backend.schema
-        trace = [entry for entry in self._trace(backend, folder, entries, logs, observed["floor"])
-                 if observed["serial"] < entry[0] <= serial]
+        trace = self._segment(self._trace(backend, folder, entries, logs, observed["floor"]),
+                              serial, observed["serial"])
         keys = trace_keys(trace, schema)
         for _ in range(8):
             frame = self._native(backend, file, prefix)
@@ -715,7 +876,7 @@ class RoomReplay:
             if exact_public_match(frame, following, schema):
                 return frame
             if keys and keys[-1][0] == public_key(following, schema) and next(trace_positions(frame, keys, schema), None) is not None:
-                reached = self._follow_trace(backend, file, prefix, frame, trace, keys)
+                reached = self._follow_trace(backend, file, prefix, frame, trace, keys, session=folder.name)
                 if reached is not None and exact_public_match(reached[0], following, schema):
                     return reached[0]
                 return None
@@ -729,26 +890,31 @@ class RoomReplay:
         s = backend.schema
         action = frame.table(s.Table.ACTIONS)[index]
         if action[s.ActionCol.VERB] == s.Verb.PROCEED:
-            return "离开商店"
+            return "离开火堆" if frame.kind == s.Kind.REST else "离开商店"
         if frame.kind == s.Kind.REST:
             option = frame.table(s.Table.OPTIONS)[action[s.ActionCol.SRC_ROW]]
             name = vocab.name("rest_option", int(option[s.OptionCol.KEY_ID]))
             return {"HEAL": "睡觉", "SMITH": "升级卡牌"}.get(name, review.asset_name(name))
         return review.branch_label(frame, index, s, vocab, names)
 
-    def _score_branch(self, backend, file, prefix, index, seed, reference, key, serial, expected, model, cache,
+    def _score_branch(self, backend, file, prefix, index, seed, reference, key, serial, expected, model, cache, origin,
                       record_result=None, inspect_menu=None, completing_target=False, fork_at=None):
         s = backend.schema
-        nested = {s.Kind.CARD_SELECT, s.Kind.CONFIRM, s.Kind.CARD_REWARD, s.Kind.BUNDLE}
         actions = [*prefix, index]
         trajectory = []
-        for _ in range(12):
+        reward_visits = defaultdict(set)
+        cancelling = False
+        # Bound runaway simulations. Only an actual outcome can supply a score.
+        for _ in range(64):
             frame = self._native(backend, file, actions, fork=len(prefix) if fork_at is None else fork_at, seed=seed)
             if frame is DEATH:
                 if not trajectory and inspect_menu:
                     inspect_menu(index, None, None)
                 return DEATH, trajectory
             if frame is None:
+                return None
+            phase = menu_phase(origin.kind, frame, s)
+            if phase == "unsupported" or cancelling and exact_public_match(frame, origin, s):
                 return None
             if (not complete_layout(frame, reference, s) or
                     (not frame.gvals[s.G.IN_COMBAT] and not getattr(frame, "relic_digest", None))):
@@ -770,16 +936,20 @@ class RoomReplay:
             targets = single_target.options(frame, s) if len(trajectory) == 1 and inspect_menu else []
             if len(trajectory) == 1 and inspect_menu:
                 inspect_menu(index, frame if targets else None, single_target.policy(result, targets))
-            if frame.kind not in nested:
+            if phase == "settled":
                 if record_result is not None:
                     record_result(index, frame, len(trajectory) > 1)
                 score = review.probability(result.get("pwin"))
                 return (score, trajectory) if score is not None else None
-            decision = next((option["row"] for option in result.get("actions", ()) if not option.get("banned")), None)
+            # Skipping a card can re-open the very same reward list. Do not
+            # repeatedly open an unchanged offer with the same frozen policy.
+            tried = reward_visits[public_key(frame, s), frame.relic_digest] if frame.kind == s.Kind.REWARD else None
+            decision = next((option["row"] for option in result.get("actions", ())
+                             if not option.get("banned") and (not tried or option["row"] not in tried)), None)
             if targets:
                 decision = single_target.policy(result, targets)
                 completing_target = True
-            elif completing_target:
+            elif completing_target and frame.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM):
                 # A selected deck card can require a separate confirmation. Never
                 # let the policy cancel it and score the return to the opening menu.
                 confirm = [i for i, a in enumerate(frame.table(s.Table.ACTIONS))
@@ -788,7 +958,13 @@ class RoomReplay:
                     return None
                 decision = confirm[0]
                 completing_target = False
+            else:
+                completing_target = False
             if not isinstance(decision, int) or not 0 <= decision < frame.n_actions:
                 return None
+            cancelling = (frame.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM)
+                          and frame.table(s.Table.ACTIONS)[decision, s.ActionCol.VERB] == s.Verb.CANCEL)
+            if tried is not None:
+                tried.add(decision)
             actions.append(decision)
         return None

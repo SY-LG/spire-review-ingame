@@ -34,19 +34,22 @@ def shop(serial, state, *, removal=False, deck_count=2, leaving=False):
 
 
 class PracticeCancellationTests(unittest.TestCase):
-    def prefix(self, records):
+    def prefix(self, records, bindings=None):
         backend = Backend()
         names = {1: "CARD_REMOVAL", 2: "SHOP_CARD", 3: "STRIKE", 4: "DEFEND"}
         backend.vocab = lambda: SimpleNamespace(name=lambda category, key: names[key])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "session").mkdir()
+            ledger = review.reward_actions.load(root / "reward-actions.jsonl", {})
+            if bindings is not None:
+                ledger.journal = SimpleNamespace(bindings=bindings, settlements={})
             with (patch.object(review, "frame_files", return_value=[1]),
                   patch.object(review, "picked_actions", return_value={}),
                   patch.object(review, "recorded_decisions", return_value=iter(records)) as scan):
                 result = practice_spec._room_prefix_steps(
                     {}, 16, "session", records[-1][0], frames_root=root, backend=backend,
-                    ledger=review.reward_actions.load(root / "reward-actions.jsonl", {}))
+                    ledger=ledger)
                 self.assertIsNotNone(scan.call_args.kwargs["ledger"])
                 return result
 
@@ -90,6 +93,48 @@ class PracticeCancellationTests(unittest.TestCase):
                                    shop(3, "unchanged", leaving=True)])
         self.assertEqual(steps, [])
         self.assertIn("移除", error)
+
+    def test_journal_shop_uses_inventory_position_and_exact_targets(self):
+        cards = [dict(id="STRIKE", upgrade=1, deckIndex=7)]
+        bindings = {
+            ("session", 1): (dict(kind="SHOP", verb="CHOOSE_OPTION",
+                                  data=dict(pos=5, price=74, id="DEFEND", cards=[])), 0),
+            ("session", 2): (dict(kind="SHOP", verb="CHOOSE_OPTION",
+                                  data=dict(pos=10, price=75, id="CARD_REMOVAL", cards=cards)), 0),
+        }
+        steps, error = self.prefix([shop(1, "entry"), shop(2, "bought", removal=True), shop(3, "removed")],
+                                    bindings)
+        self.assertFalse(error)
+        self.assertEqual([(x["kind"], x["index"], x["price"]) for x in steps],
+                         [("ShopBuy", 5, 74), ("ShopRemoval", 10, 75)])
+        self.assertEqual(steps[1]["cards"], cards)
+
+    def test_journal_event_without_history_uses_native_identity(self):
+        bindings = {("session", 1): (dict(kind="EVENT", verb="CHOOSE_OPTION", data=dict(
+            id="BUTTON", pos=2, historyKey=None, eventId="TRIAL", relicId="R", cards=[])), 0)}
+        records = [record(1, "EVENT", "start"), record(2, "EVENT", "next")]
+        steps, error = self.prefix(records, bindings)
+        self.assertFalse(error)
+        self.assertEqual(steps, [dict(kind="EventChoose", label="BUTTON", index=2, eventId="TRIAL",
+                                      eventRelicId="R", historyKey=None, cards=[])])
+        self.assertTrue(self.prefix(records, {})[1])
+
+    def test_potion_use_requires_owned_slot_and_matching_commit(self):
+        first = record(1, "SHOP", "shop", "USE_POTION")
+        records = [first, shop(2, "after")]
+        self.assertIn("药水来源", self.prefix(records, {})[1])
+        frame = first[3]
+        row = frame.table(s.Table.ACTIONS)[0]
+        row[s.ActionCol.SRC_TABLE], row[s.ActionCol.SRC_ROW] = s.Table.POTIONS, 0
+        potions = np.zeros((1, s.N_COLS[s.Table.POTIONS]), dtype="<i4")
+        potions[0, s.PotionCol.ZONE] = s.ItemZone.OWNED
+        frame.table = lambda key, default=frame.table: potions if key == s.Table.POTIONS else default(key)
+        self.assertIn("日志", self.prefix(records, {})[1])
+        event = dict(floor=16, kind="POTION", verb="USE_POTION", data=dict(id="HEAL", slot=0))
+        bindings = {("session", 1): (event, 0)}
+        self.assertEqual(self.prefix(records, bindings), ([dict(kind="UsePotion", label="HEAL", index=0)], ""))
+        event["data"]["slot"] = 1
+        self.assertIn("日志", self.prefix(records, bindings)[1])
 
     def test_nested_event_cancel_does_not_erase_prior_completed_stage(self):
         steps, error = self.prefix([record(1, "EVENT", "start"), record(2, "EVENT", "branch"),
