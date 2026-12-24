@@ -17,6 +17,7 @@ using System.Security.Cryptography;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Runs.History;
@@ -46,6 +47,8 @@ internal sealed class RewardActionRecorder : IDisposable
     private Pending? _openCard;
     private static readonly System.Reflection.FieldInfo? CardAlternatives =
         AccessTools.Field(typeof(NCardRewardSelectionScreen), "_extraOptions");
+    private static readonly System.Reflection.FieldInfo? SpecialCardField =
+        AccessTools.Field(typeof(SpecialCardReward), "_card");
     private readonly string _instance = Guid.NewGuid().ToString("N");
     private int _disposed;
 
@@ -167,9 +170,26 @@ internal sealed class RewardActionRecorder : IDisposable
     {
         if (!TakePending(reward, out var pending))
             return;
-        var cards = reward is CardReward cardReward
-            ? ChosenCards(cardReward, pending.CardChoicesBefore)
-            : new List<CardRecord>();
+        List<CardRecord> cards;
+        if (reward is CardReward cardReward)
+        {
+            cards = ChosenCards(cardReward, pending.CardChoicesBefore);
+        }
+        else if (reward is SpecialCardReward special && SpecialCardOf(special) is { } specialCard)
+        {
+            cards = new List<CardRecord>
+            {
+                new()
+                {
+                    Id = specialCard.Id.Entry,
+                    Upgrade = specialCard.CurrentUpgradeLevel,
+                },
+            };
+        }
+        else
+        {
+            cards = new List<CardRecord>();
+        }
         Write(pending, cards, skipped: cards.Count == 0 && IsSkip(pending.Alternative));
     }
 
@@ -294,12 +314,16 @@ internal sealed class RewardActionRecorder : IDisposable
         return result;
     }
 
+    private static CardModel? SpecialCardOf(SpecialCardReward reward) =>
+        SpecialCardField?.GetValue(reward) as CardModel;
+
     private static string RewardTypeName(Reward reward) => reward switch
     {
         GoldReward => "gold",
         RelicReward => "relic",
         PotionReward => "potion",
         CardReward => "card",
+        SpecialCardReward => "special_card",
         _ => reward.GetType().Name,
     };
 
@@ -308,6 +332,7 @@ internal sealed class RewardActionRecorder : IDisposable
         RelicReward relic => (relic.ClaimedRelic ?? relic.Relic)?.Id.Entry,
         PotionReward potion => (potion.ClaimedPotion ?? potion.Potion)?.Id.Entry,
         CardReward => cards.FirstOrDefault()?.Id,
+        SpecialCardReward special => SpecialCardOf(special)?.Id.Entry ?? cards.FirstOrDefault()?.Id,
         _ => null,
     };
 

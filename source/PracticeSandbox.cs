@@ -97,7 +97,7 @@ internal static class PracticeSandbox
     private static string _sessionId = "";
     private static CancellationTokenSource? _sessionCts;
     private static bool _exitingToMenuOrTimeline;
-    private static bool _suppressNextMenuExit;
+    private static string? _pendingMenuExitReason;
 
     private static PracticeSaveStore? _practiceStore;
     private static MigrationManager? _practiceMigration;
@@ -663,11 +663,19 @@ internal static class PracticeSandbox
             _isIsolated = false;
             _state = PracticeState.Idle;
             _sessionId = "";
+            _pendingMenuExitReason = null;
             summary = Audit.FormatSummary();
         }
 
         storeToDelete?.DeleteSessionDirectory();
         SetAdvisorSettingsModelButtonsLocked(false);
+        // Double-safety: if NMainMenu was already mounted while isolation finished releasing,
+        // refresh its Continue/Abandon buttons against the real official SaveManager.
+        Callable.From(() =>
+        {
+            if (NGame.Instance?.MainMenu is { } mm && GodotObject.IsInstanceValid(mm))
+                mm.RefreshButtons();
+        }).CallDeferred();
         if (wasIsolated)
         {
             GD.Print($"[SpireReview] PracticeSandbox exited ({reason ?? "normal"}). Audit: {summary}");
@@ -688,6 +696,7 @@ internal static class PracticeSandbox
         _isIsolated = false;
         _state = PracticeState.Idle;
         _sessionId = "";
+        _pendingMenuExitReason = null;
         if (progressToRestore is not null)
         {
             try { SaveManager.Instance.Progress = progressToRestore; } catch { }
@@ -1114,11 +1123,11 @@ internal static class PracticeSandbox
         return false;
     }
 
-    public static void SuppressNextMenuExit()
+    public static void SetPendingMenuExitReason(string reason)
     {
         lock (Gate)
         {
-            _suppressNextMenuExit = true;
+            _pendingMenuExitReason = reason;
         }
     }
 
@@ -1127,25 +1136,25 @@ internal static class PracticeSandbox
         lock (Gate)
         {
             if (_isIsolated)
-            {
-                if (_suppressNextMenuExit)
-                    _suppressNextMenuExit = false;
-                else
-                    _exitingToMenuOrTimeline = true;
-            }
+                _exitingToMenuOrTimeline = true;
         }
     }
 
     private static void AfterCleanUpPostfix()
     {
         bool shouldExit;
+        string reason;
         lock (Gate)
         {
             shouldExit = _isIsolated && _exitingToMenuOrTimeline;
+            reason = _pendingMenuExitReason ?? "returned_to_menu_or_timeline";
             if (shouldExit)
+            {
                 _exitingToMenuOrTimeline = false;
+                _pendingMenuExitReason = null;
+            }
         }
         if (shouldExit)
-            _ = ExitAsync("returned_to_menu_or_timeline");
+            _ = ExitAsync(reason);
     }
 }

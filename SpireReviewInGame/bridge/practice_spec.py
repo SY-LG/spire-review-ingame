@@ -337,6 +337,14 @@ def _reward_step(item, floor):
         raise ValueError(f"第 {floor} 层前序卡牌奖励包含多选（{len(cards)} 张），无法快进。")
     if item.get("type") not in _REWARD_TYPE_MAP:
         raise ValueError(f"第 {floor} 层奖励类型无法核实。")
+    if item.get("type") == "special_card":
+        rid = item.get("id")
+        card = cards[0] if len(cards) == 1 and isinstance(cards[0], dict) else None
+        upg = card.get("upgrade") if card is not None else None
+        if (not isinstance(rid, str) or not rid
+                or card is None or card.get("id") != rid
+                or not isinstance(upg, int) or isinstance(upg, bool) or upg < 0):
+            raise ValueError(f"第 {floor} 层特殊卡牌奖励缺少有效的卡牌身份或强化等级，无法核实。")
     return dict(kind="RewardClaim", label=_REWARD_TYPE_MAP[item["type"]], index=-1,
                 rewardId=item.get("id") or "", amount=int(item.get("amount") or 0), rerolled=False,
                 cards=cards, subLabel=cards[0]["id"] if cards else "",
@@ -349,8 +357,107 @@ def _prior_claims(ledger, floor, session, serial):
             and 0 < item["open_frame"] < serial and (item.get("card_frame") or 0) < serial]
 
 
-def _extract_reward_prefix_steps(ledger, floor, session, serial, category):
-    steps = [_reward_step(item, floor) for item in _prior_claims(ledger, floor, session, serial)]
+def _validate_turn_start_advisor_frame(
+    frames_root: Path,
+    session: str,
+    serial: int,
+    floor: int,
+    target_turn: int = 0,
+    backend=None,
+) -> Path | None:
+    """Verify a TurnStart Advisor frame is non-auto, in combat, on the target floor/round, and COMBAT kind.
+
+    Returns the validated .bin Path, or None when the serial is stale (e.g. prior-floor MAP or
+    previous-turn end_turn frame), automatic (-auto.bin), missing, or mismatched so turn-start
+    launch degrades safely without contaminating expectedState or Advisor handoff.
+    """
+    if not session or serial <= 0:
+        return None
+    folder = frames_root / session
+    if not folder.is_dir():
+        return None
+    entries = review.frame_files(folder)
+    matched = next(((p, auto) for p, ser, _, auto in entries if ser == serial), None)
+    if matched is None:
+        return None
+    path, is_auto = matched
+    if is_auto or not path.is_file():
+        return None
+    be = backend or _load_recording_backend()
+    if be is None:
+        return None
+    try:
+        frame = be.decode(path.read_bytes())
+    except Exception:
+        return None
+    schema = be.schema
+    if int(frame.gvals[schema.G.TOTAL_FLOOR]) != floor:
+        return None
+    if hasattr(schema.G, "IN_COMBAT") and not int(frame.gvals[schema.G.IN_COMBAT]):
+        return None
+    if target_turn > 0 and hasattr(schema.G, "COMBAT_ROUND") and int(frame.gvals[schema.G.COMBAT_ROUND]) != target_turn:
+        return None
+    if frame.kind != schema.Kind.COMBAT:
+        return None
+    return path
+
+
+def _extract_reward_prefix_steps(ledger, floor, session, serial, category, *, frames_root: Path | None = None, backend=None):
+    timeline: list[tuple[tuple[int, int], dict]] = []
+    for idx, item in enumerate(_prior_claims(ledger, floor, session, serial)):
+        done_frame = max(int(item.get("open_frame") or 0), int(item.get("card_frame") or 0))
+        timeline.append(((done_frame, idx), _reward_step(item, floor)))
+
+    # Merge Advisor-recorded DISCARD_POTION actions during post-combat reward screens in serial order.
+    if frames_root is not None and session and serial > 0:
+        folder = frames_root / session
+        if folder.is_dir():
+            entries = review.frame_files(folder)
+            be = backend or _load_recording_backend()
+            if entries and be is not None:
+                schema = be.schema
+                vocab = be.vocab()
+                logs = review.picked_actions(frames_root.parent, [folder])
+                stream: list[tuple[int, bool, object, bool, int]] = []
+                target_frame = None
+                for ser, _, auto, frame, actual, action in review.recorded_decisions(folder, entries, be, logs, vocab=vocab):
+                    if ser > serial:
+                        break
+                    if ser == serial:
+                        target_frame = frame
+                        break
+                    stream.append((int(ser), bool(auto), frame, bool(actual), int(action) if isinstance(action, int) else -1))
+                if target_frame is not None and int(target_frame.gvals[schema.G.TOTAL_FLOOR]) == floor:
+                    target_ep = int(target_frame.episode_id)
+                    for ser, auto, frame, actual, action in stream:
+                        if auto or not actual:
+                            continue
+                        if int(frame.episode_id) != target_ep or int(frame.gvals[schema.G.TOTAL_FLOOR]) != floor:
+                            continue
+                        if frame.kind not in (schema.Kind.REWARD, schema.Kind.CARD_REWARD):
+                            continue
+                        if action < 0 or action >= frame.n_actions:
+                            continue
+                        act_row = frame.table(schema.Table.ACTIONS)[action]
+                        verb = int(act_row[schema.ActionCol.VERB])
+                        is_use_potion = hasattr(schema.Verb, "USE_POTION") and verb == int(schema.Verb.USE_POTION)
+                        if verb != int(schema.Verb.DISCARD_POTION) and not is_use_potion:
+                            continue
+                        src_row = int(act_row[schema.ActionCol.SRC_ROW])
+                        potions = frame.table(schema.Table.POTIONS)
+                        if (act_row[schema.ActionCol.SRC_TABLE] != schema.Table.POTIONS
+                                or not 0 <= src_row < len(potions)
+                                or potions[src_row][schema.PotionCol.ZONE] != schema.ItemZone.OWNED):
+                            raise ValueError(f"第 {floor} 层无法核实{'使用' if is_use_potion else '丢弃'}的药水。")
+                        slot = int(potions[src_row][schema.PotionCol.SLOT])
+                        name = vocab.name("potion", int(potions[src_row][schema.PotionCol.POTION_ID]))
+                        if slot < 0 or not name:
+                            raise ValueError(f"第 {floor} 层无法确认药水槽位与种类。")
+                        step_kind = "UsePotion" if is_use_potion else "DiscardPotion"
+                        timeline.append(((ser, -1), {"kind": step_kind, "label": name, "index": slot}))
+
+    timeline.sort(key=lambda pair: pair[0])
+    steps = [st for _, st in timeline]
     if category in ("card", "card_reward"):
         steps.append(dict(kind="OpenCardReward", label="CardReward", index=-1))
     return steps
@@ -472,16 +579,17 @@ def _room_prefix_steps(
         verb = int(act_row[schema.ActionCol.VERB])
         src_row = int(act_row[schema.ActionCol.SRC_ROW])
 
-        if verb == int(schema.Verb.DISCARD_POTION):
+        is_use_potion = hasattr(schema.Verb, "USE_POTION") and verb == int(schema.Verb.USE_POTION)
+        if verb == int(schema.Verb.DISCARD_POTION) or is_use_potion:
             potions = frame.table(schema.Table.POTIONS)
             if (act_row[schema.ActionCol.SRC_TABLE] != schema.Table.POTIONS or not 0 <= src_row < len(potions)
                     or potions[src_row][schema.PotionCol.ZONE] != schema.ItemZone.OWNED):
-                return [], f"第 {floor} 层无法核实丢弃的药水。"
+                return [], f"第 {floor} 层无法核实{'使用' if is_use_potion else '丢弃'}的药水。"
             slot = int(potions[src_row][schema.PotionCol.SLOT])
             name = vocab.name("potion", int(potions[src_row][schema.PotionCol.POTION_ID]))
             if slot < 0 or not name:
                 return [], f"第 {floor} 层无法确认药水槽位与种类。"
-            steps.append({"kind": "DiscardPotion", "label": name, "index": slot})
+            steps.append({"kind": "UsePotion" if is_use_potion else "DiscardPotion", "label": name, "index": slot})
         elif after_combat:
             continue
         elif frame.kind == schema.Kind.SHOP:
@@ -937,7 +1045,10 @@ def build_practice_spec(
             if ledger is None and eff_session and eff_serial > 0:
                 ledger = review.reward_actions.load(rlog, run)
             if post_room and map_state is None and ledger is not None:
-                room_prefix = _extract_reward_prefix_steps(ledger, floor, eff_session, eff_serial, review_category)
+                room_prefix = _extract_reward_prefix_steps(
+                    ledger, floor, eff_session, eff_serial, review_category,
+                    frames_root=eff_frames_root, backend=room_backend,
+                )
             elif not finished_event and ledger is not None:
                 room_prefix, prefix_err = _room_prefix_steps(
                     run, floor, eff_session, eff_serial, frames_root=eff_frames_root,
@@ -1106,7 +1217,26 @@ def build_practice_spec(
             a.get("session") == target_frame_sess and a.get("serial") == target_frame_ser
             for a in prefix_actions
         )
-        target_frame_file = _find_frame_file(eff_frames_root, target_frame_sess, target_frame_ser)
+        target_frame_file: Path | None = None
+        if target_frame_sess and target_frame_ser > 0:
+            if not (eff_session and eff_serial > 0) and boundary_kind != "PendingChoice":
+                # When shared_with_prefix is True (e.g. a later turn's first action sharing the
+                # previous turn's end_turn frame), preserve upstream ReplayBurst recovery via SpireHost
+                # while still rejecting non-combat / prior-floor / -auto frames.
+                check_turn = 0 if shared_with_prefix else int(expected_state["round"])
+                target_frame_file = _validate_turn_start_advisor_frame(
+                    eff_frames_root,
+                    target_frame_sess,
+                    target_frame_ser,
+                    floor,
+                    target_turn=check_turn,
+                )
+                if target_frame_file is None:
+                    target_frame_sess = ""
+                    target_frame_ser = 0
+                    shared_with_prefix = False
+            else:
+                target_frame_file = _find_frame_file(eff_frames_root, target_frame_sess, target_frame_ser)
         choice_sha = ""
         advisor_error = ""
         anchor_session, anchor_serial = "", 0

@@ -129,6 +129,12 @@ class RewardLedger:
                 prefix = "重掷后" if item.get("rerolled") else ""
                 label = prefix + ("选择「" + "、".join(cards) + "」" if cards else
                                   "跳过选牌" if item.get("skipped") else "完成卡牌奖励（未录到具体选项）")
+            elif kind == "special_card":
+                cards = [model_title(names, "card", c["id"]) + "+" * c.get("upgrade", 0)
+                         for c in item.get("cards", []) if c.get("id")]
+                if not cards and key:
+                    cards = [model_title(names, "card", key)]
+                label = "领取卡牌「" + "、".join(cards) + "」" if cards else "领取特殊卡牌（未录到具体选项）"
             else:
                 label = "领取奖励 · " + kind
             result.append({"floor": item["floor"], "label": label, "session": item.get("session", ""),
@@ -161,12 +167,26 @@ def _matches(frame, action, item, s, vocab):
     o = frame.table(table)[index]
     if o[s.OptionCol.KIND] != s.OptionKind.REWARD_ITEM:
         return False
-    kind = vocab.name("enum:RewardType", int(o[s.OptionCol.KEY_ID])).lower()
+    raw_kind = vocab.name("enum:RewardType", int(o[s.OptionCol.KEY_ID])).lower()
+    kind = "special_card" if raw_kind in ("specialcard", "special_card") else raw_kind
     if kind != item["type"]:
         return False
     if kind == "gold":
         return item.get("amount") == o[s.OptionCol.AMOUNT]
     if kind == "card":
+        return True
+    if kind == "special_card":
+        cards = item.get("cards") or []
+        ref = int(o[s.OptionCol.REF_ROW])
+        if o[s.OptionCol.REF_TABLE] != s.Table.CARDS or not 0 <= ref < len(frame.table(s.Table.CARDS)):
+            return False
+        card = frame.table(s.Table.CARDS)[ref]
+        card_name = vocab.name("card", int(card[s.CardCol.CARD_ID]))
+        card_upg = int(card[s.CardCol.UPGRADE_LEVEL])
+        if not item.get("id") or card_name != item["id"]:
+            return False
+        if cards and (len(cards) != 1 or cards[0].get("id") != card_name or int(cards[0].get("upgrade", 0)) != card_upg):
+            return False
         return True
     cols = {"potion": (s.Table.POTIONS, s.PotionCol.POTION_ID), "relic": (s.Table.RELICS, s.RelicCol.RELIC_ID)}
     if kind not in cols or not item.get("id"):

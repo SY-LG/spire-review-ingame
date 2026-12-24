@@ -367,6 +367,251 @@ class PracticeSpecTests(unittest.TestCase):
             self.assertFalse(spec_mp["ok"])
             self.assertIn("多选", spec_mp["error"])
 
+    def test_extract_reward_prefix_merges_discard_potion_in_serial_order(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        class _Schema:
+            class G:
+                TOTAL_FLOOR = 0
+            class Kind:
+                MAP = 1
+                REWARD = 4
+                CARD_REWARD = 5
+            class Table:
+                ACTIONS = 0
+                POTIONS = 1
+            class ActionCol:
+                VERB = 0
+                SRC_TABLE = 1
+                SRC_ROW = 2
+            class PotionCol:
+                POTION_ID = 0
+                SLOT = 1
+                ZONE = 2
+            class ItemZone:
+                OWNED = 1
+            class Verb:
+                DISCARD_POTION = 5
+                USE_POTION = 6
+                CHOOSE_OPTION = 11
+
+        class _Vocab:
+            def name(self, cat, idx):
+                return {("potion", 42): "CLARITY", ("potion", 77): "FRUIT_JUICE"}.get((cat, idx), "")
+
+        class _Backend:
+            schema = _Schema
+            def vocab(self):
+                return _Vocab()
+
+        class _Frame:
+            def __init__(self, floor, kind, ep=1, actions=None, potions=None):
+                self.gvals = [floor]
+                self.kind = kind
+                self.episode_id = ep
+                self._actions = actions or []
+                self._potions = potions or []
+                self.n_actions = len(self._actions)
+            def table(self, t):
+                return self._actions if t == _Schema.Table.ACTIONS else self._potions
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sess_dir = root / "frames" / "sess-1"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            ledger = SimpleNamespace(claims=[
+                {"floor": 7, "session": "sess-1", "open_frame": 720, "card_frame": 0, "type": "gold", "amount": 20},
+                {"floor": 7, "session": "sess-1", "open_frame": 723, "card_frame": 724, "type": "card", "cards": [{"id": "SPUR", "upgrade": 0}]},
+                {"floor": 7, "session": "sess-1", "open_frame": 726, "card_frame": 0, "type": "potion", "id": "TOUCH_OF_INSANITY"},
+            ])
+            entries = [
+                (sess_dir / "00725-Reward.bin", 725, "REWARD", False),
+                (sess_dir / "00726-Reward.bin", 726, "REWARD", False),
+                (sess_dir / "00727-Reward.bin", 727, "REWARD", False),
+            ]
+            stream = [
+                (725, None, False, _Frame(7, _Schema.Kind.REWARD, actions=[[5, 1, 0]], potions=[[42, 0, 1]]), True, 0),
+                (726, None, False, _Frame(7, _Schema.Kind.REWARD, actions=[[6, 1, 0]], potions=[[77, 1, 1]]), True, 0),
+                (727, None, False, _Frame(7, _Schema.Kind.REWARD, actions=[[11, 0, 0]]), True, 0),
+            ]
+            with mock.patch.object(practice_spec.review, "frame_files", return_value=entries), \
+                 mock.patch.object(practice_spec.review, "picked_actions", return_value={}), \
+                 mock.patch.object(practice_spec.review, "recorded_decisions", return_value=stream):
+                steps = practice_spec._extract_reward_prefix_steps(
+                    ledger, 7, "sess-1", 727, "reward", frames_root=root / "frames", backend=_Backend()
+                )
+            self.assertEqual(
+                [(s["kind"], s.get("label"), s.get("index")) for s in steps],
+                [
+                    ("RewardClaim", "GoldReward", -1),
+                    ("RewardClaim", "CardReward", -1),
+                    ("DiscardPotion", "CLARITY", 0),
+                    ("UsePotion", "FRUIT_JUICE", 1),
+                    ("RewardClaim", "PotionReward", -1),
+                ],
+            )
+
+    def test_validate_turn_start_advisor_frame_rejects_stale_and_auto(self):
+        from unittest import mock
+
+        class _Schema:
+            class G:
+                TOTAL_FLOOR = 0
+                IN_COMBAT = 1
+                COMBAT_ROUND = 2
+            class Kind:
+                MAP = 1
+                COMBAT = 2
+
+        class _Frame:
+            def __init__(self, floor, kind, in_combat=1, combat_round=1):
+                self.gvals = [floor, in_combat, combat_round]
+                self.kind = kind
+
+        class _Backend:
+            schema = _Schema
+            def __init__(self, mapping):
+                self._mapping = mapping
+            def decode(self, raw: bytes):
+                return self._mapping[raw]
+
+        with tempfile.TemporaryDirectory() as td:
+            frames_root = Path(td)
+            sess_dir = frames_root / "sess-1"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            f_map = sess_dir / "00894-Map.bin"
+            f_auto = sess_dir / "00895-Combat-auto.bin"
+            f_combat = sess_dir / "00896-Combat.bin"
+            f_prev_round = sess_dir / "00898-Combat.bin"
+            for f, b in [(f_map, b"map"), (f_auto, b"auto"), (f_combat, b"combat"), (f_prev_round, b"prev")]:
+                f.write_bytes(b)
+            entries = [
+                (f_map, 894, "MAP", False),
+                (f_auto, 895, "COMBAT", True),
+                (f_combat, 896, "COMBAT", False),
+                (f_prev_round, 898, "COMBAT", False),
+            ]
+            be = _Backend({
+                b"map": _Frame(48, 1, in_combat=0, combat_round=0),
+                b"auto": _Frame(49, 2, in_combat=1, combat_round=1),
+                b"combat": _Frame(49, 2, in_combat=1, combat_round=4),
+                b"prev": _Frame(49, 2, in_combat=1, combat_round=3),
+            })
+            with mock.patch.object(practice_spec.review, "frame_files", return_value=entries):
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 894, 49, target_turn=1, backend=be))
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 895, 49, target_turn=1, backend=be))
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 898, 49, target_turn=4, backend=be))
+                self.assertEqual(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 896, 49, target_turn=4, backend=be), f_combat)
+                # target_turn=0 (shared_with_prefix / ReplayBurst) permits previous-round combat frame,
+                # while still rejecting prior-floor MAP and -auto.bin frames.
+                self.assertEqual(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 898, 49, target_turn=0, backend=be), f_prev_round)
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 894, 49, target_turn=0, backend=be))
+                self.assertIsNone(practice_spec._validate_turn_start_advisor_frame(frames_root, "sess-1", 895, 49, target_turn=0, backend=be))
+
+    def test_special_card_reward_extraction_and_matching(self):
+        from types import SimpleNamespace
+        import reward_actions
+
+        ledger = SimpleNamespace(claims=[{
+            "floor": 20, "session": "s1", "open_frame": 20779, "card_frame": 0,
+            "type": "special_card", "id": "EQUILIBRIUM",
+            "cards": [{"id": "EQUILIBRIUM", "upgrade": 1}],
+        }])
+        steps = practice_spec._extract_reward_prefix_steps(ledger, 20, "s1", 20780, "reward")
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(
+            (steps[0]["kind"], steps[0]["label"], steps[0]["rewardId"], steps[0]["subLabel"], steps[0]["subUpgrade"]),
+            ("RewardClaim", "SpecialCardReward", "EQUILIBRIUM", "EQUILIBRIUM", 1),
+        )
+
+        # Verify reward_actions.RewardLedger.labels + _matches for both "SpecialCard" and "special_card" enum names.
+        rl = reward_actions.RewardLedger({}, [{
+            "floor": 20, "session": "s1", "seq": 1, "instance": "i1",
+            "type": "special_card", "id": "EQUILIBRIUM",
+            "cards": [{"id": "EQUILIBRIUM", "upgrade": 1}],
+        }])
+        labels = rl.labels({"card": {"EQUILIBRIUM": "均衡"}})
+        self.assertEqual(labels[0]["label"], "领取卡牌「均衡+」")
+
+        class _Arr:
+            def __init__(self, rows):
+                self._rows = rows
+            def __getitem__(self, idx):
+                return self._rows[idx]
+            def __len__(self):
+                return len(self._rows)
+
+        class _Schema:
+            class Kind:
+                CARD_REWARD = 5
+                REWARD = 4
+            class Table:
+                OPTIONS = 1
+                CARDS = 2
+            class ActionCol:
+                VERB = 0
+                SRC_TABLE = 1
+                SRC_ROW = 2
+            class OptionCol:
+                KIND = 0
+                KEY_ID = 1
+                REF_TABLE = 2
+                REF_ROW = 3
+            class OptionKind:
+                REWARD_ITEM = 10
+            class CardCol:
+                CARD_ID = 0
+                UPGRADE_LEVEL = 1
+            class Verb:
+                CHOOSE_OPTION = 11
+
+        class _Vocab:
+            def __init__(self, enum_name):
+                self._enum_name = enum_name
+            def name(self, cat, idx):
+                if cat == "enum:RewardType":
+                    return self._enum_name
+                if cat == "card" and idx == 77:
+                    return "EQUILIBRIUM"
+                return ""
+
+        class _Frame:
+            kind = _Schema.Kind.REWARD
+            def table(self, t):
+                if t == _Schema.Table.OPTIONS:
+                    return _Arr([[_Schema.OptionKind.REWARD_ITEM, 1, _Schema.Table.CARDS, 0]])
+                if t == _Schema.Table.CARDS:
+                    return _Arr([[77, 1]])
+                return _Arr([])
+
+        import numpy as np
+        act = np.array([_Schema.Verb.CHOOSE_OPTION, _Schema.Table.OPTIONS, 0])
+        item_ok = {"type": "special_card", "id": "EQUILIBRIUM", "cards": [{"id": "EQUILIBRIUM", "upgrade": 1}]}
+        item_bad_upg = {"type": "special_card", "id": "EQUILIBRIUM", "cards": [{"id": "EQUILIBRIUM", "upgrade": 0}]}
+        item_bad_id = {"type": "special_card", "id": "STRIKE", "cards": [{"id": "STRIKE", "upgrade": 1}]}
+        for enum_name in ("SpecialCard", "special_card"):
+            voc = _Vocab(enum_name)
+            self.assertTrue(reward_actions._matches(_Frame(), act, item_ok, _Schema, voc))
+            self.assertFalse(reward_actions._matches(_Frame(), act, item_bad_upg, _Schema, voc))
+            self.assertFalse(reward_actions._matches(_Frame(), act, item_bad_id, _Schema, voc))
+
+    def test_reward_step_rejects_invalid_special_card_identity(self):
+        invalid_items = [
+            {"type": "special_card", "id": "", "cards": [{"id": "", "upgrade": 0}]},
+            {"type": "special_card", "cards": [{"id": "EQUILIBRIUM", "upgrade": 0}]},
+            {"type": "special_card", "id": "EQUILIBRIUM", "cards": []},
+            {"type": "special_card", "id": "EQUILIBRIUM", "cards": [{"id": "STRIKE", "upgrade": 1}]},
+            {"type": "special_card", "id": "EQUILIBRIUM", "cards": [{"id": "EQUILIBRIUM"}]},
+            {"type": "special_card", "id": "EQUILIBRIUM", "cards": [{"id": "EQUILIBRIUM", "upgrade": None}]},
+            {"type": "special_card", "id": "EQUILIBRIUM", "cards": [{"id": "EQUILIBRIUM", "upgrade": -1}]},
+            {"type": "special_card", "id": "EQUILIBRIUM", "cards": [{"id": "EQUILIBRIUM", "upgrade": True}]},
+        ]
+        for item in invalid_items:
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError):
+                    practice_spec._reward_step(item, 20)
+
 
 if __name__ == "__main__":
     unittest.main()

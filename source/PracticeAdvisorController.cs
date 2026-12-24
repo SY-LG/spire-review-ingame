@@ -100,7 +100,6 @@ internal static class PracticeAdvisorController
     private static Stopwatch? _submittedWatch;
     private static TaskCompletionSource<bool>? _t0ConfirmTcs;
     private static long _lastObservedLiveSerial = -1;
-    private static int _lastSubmittedPrevAction = -1;
     private static int _reattachGeneration;
     private static string _statusText = "Advisor 推理已关闭";
     private static int _slCounter;
@@ -430,7 +429,6 @@ internal static class PracticeAdvisorController
                 _submittedSerial = -1;
                 _submittedWatch = null;
                 _lastObservedLiveSerial = -1;
-                _lastSubmittedPrevAction = res.LastAction;
                 _t0ConfirmTcs?.TrySetResult(false);
                 t0Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _t0ConfirmTcs = t0Tcs;
@@ -599,10 +597,6 @@ internal static class PracticeAdvisorController
                 if (!isPeek)
                     return false;
             }
-            else if (_state == AdvisorHandoffState.Live && !isPeek)
-            {
-                _lastSubmittedPrevAction = req.Header["prev_action"]?.GetValue<int>() ?? -1;
-            }
         }
         return true;
     }
@@ -730,11 +724,9 @@ internal static class PracticeAdvisorController
         else if (st == AdvisorHandoffState.Live && shownSerial > 0)
         {
             long prevSeen;
-            int prevAct;
             lock (Gate)
             {
                 prevSeen = _lastObservedLiveSerial;
-                prevAct = _lastSubmittedPrevAction;
                 if (shownSerial > prevSeen)
                     _lastObservedLiveSerial = shownSerial;
             }
@@ -746,9 +738,9 @@ internal static class PracticeAdvisorController
                 {
                     FailClosed("Advisor 推理已关闭（推理服务报错）", (string?)reply["error"] ?? "live reply ok=false");
                 }
-                else if (trackersReset && prevAct >= 0)
+                else if (trackersReset)
                 {
-                    FailClosed("Advisor 推理已关闭（运行期上下文意外重置）", $"live trackers_reset=true with prev_action={prevAct}");
+                    GD.Print($"[SpireReview] PracticeAdvisor live trackers_reset observed at serial={shownSerial}; allowing server self-healing.");
                 }
             }
         }

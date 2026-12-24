@@ -242,6 +242,7 @@ internal static class PracticeBranch
     private static readonly MethodInfo? RewardButtonGetRewardMethod = AccessTools.Method(typeof(NRewardButton), "GetReward");
     private static readonly PropertyInfo? RelicStatusProp = AccessTools.Property(typeof(RelicModel), "Status");
     private static readonly FieldInfo? RelicStatusField = AccessTools.Field(typeof(RelicModel), "_status");
+    private static readonly FieldInfo? SpecialCardRewardCardField = AccessTools.Field(typeof(SpecialCardReward), "_card");
 
     private static PracticeLaunchSpec? _lastSpec;
     private static Action? _closeOverlay;
@@ -547,8 +548,8 @@ internal static class PracticeBranch
             var game = NGame.Instance;
             if (game is not null && GodotObject.IsInstanceValid(game) && PracticeSandbox.OwnsCurrentRunState(sessionId))
             {
-                // Suppress the generic returned_to_menu exit toast so we show the explicit error dialog instead.
-                PracticeSandbox.SuppressNextMenuExit();
+                // Pass the explicit error reason so AfterCleanUpPostfix releases isolation BEFORE LoadMainMenu().
+                PracticeSandbox.SetPendingMenuExitReason(reason);
                 await game.ReturnToMainMenu();
             }
         }
@@ -556,7 +557,8 @@ internal static class PracticeBranch
         {
             GD.PushError("[SpireReview] AbortAndReturnToMenuAsync failed: " + ex.Message);
         }
-        await PracticeSandbox.ExitAsync(reason, sessionId);
+        if (PracticeSandbox.IsIsolated)
+            await PracticeSandbox.ExitAsync(reason, sessionId);
     }
 
     private static void NormalizeSingleplayerNetId(SerializableRun save)
@@ -584,11 +586,21 @@ internal static class PracticeBranch
 
     private static void ApplyDisabledMeltedRelics(RunState state, List<PracticeMeltedSlot> disabledMelted)
     {
-        if (disabledMelted.Count == 0)
-            return;
         if (state.Players.Count == 0)
+        {
+            if (disabledMelted.Count == 0)
+                return;
             throw new InvalidOperationException("无法恢复熔化遗物状态：玩家列表为空。");
+        }
         var relics = state.Players[0].Relics;
+        foreach (var relic in relics)
+        {
+            // LavaRock.HasTriggered is persisted in .save, but its setter in STS2 v0.115.0
+            // does not restore RelicStatus.Disabled after deserialization.
+            if (relic is MegaCrit.Sts2.Core.Models.Relics.LavaRock { HasTriggered: true } &&
+                relic.Status == RelicStatus.Normal)
+                SetRelicStatus(relic, RelicStatus.Disabled);
+        }
         foreach (var slot in disabledMelted)
         {
             if (slot.Pos < 0 || slot.Pos >= relics.Count)
@@ -694,6 +706,22 @@ internal static class PracticeBranch
                     if (pot.Id.Entry != step.Label)
                         throw new InvalidOperationException($"房间快进丢弃药水失败：槽位 {step.Index} 的药水与实战不一致。");
                     await PotionCmd.Discard(pot);
+                    break;
+
+                case "UsePotion":
+                    if (step.Index < 0 || step.Index >= player.PotionSlots.Count)
+                        throw new InvalidOperationException($"房间快进使用药水槽位越界：{step.Index}。");
+                    if (player.GetPotionAtSlotIndex(step.Index) is not { } usePot)
+                        throw new InvalidOperationException($"房间快进使用药水失败：槽位 {step.Index} 为空。");
+                    if (!string.IsNullOrEmpty(step.Label) && usePot.Id.Entry != step.Label)
+                        throw new InvalidOperationException($"房间快进使用药水失败：槽位 {step.Index} 预期 {step.Label}，实际 {usePot.Id.Entry}。");
+                    usePot.EnqueueManualUse(null);
+                    await WaitForRoomAsync(
+                        () => !ReferenceEquals(player.GetPotionAtSlotIndex(step.Index), usePot) &&
+                              run.ActionExecutor.CurrentlyRunningAction is null &&
+                              run.ActionQueueSet.IsEmpty,
+                        token,
+                        $"房间快进使用药水超时：{step.Label}。");
                     break;
 
                 case "ShopBuy":
@@ -1045,7 +1073,8 @@ internal static class PracticeBranch
             "GoldReward" => r is GoldReward,
             "PotionReward" => r is PotionReward,
             "RelicReward" => r is RelicReward,
-            "CardReward" or "SpecialCardReward" => r is CardReward,
+            "CardReward" => r is CardReward,
+            "SpecialCardReward" => r is SpecialCardReward,
             _ => r.GetType().Name == step.Label
         }).ToList();
 
@@ -1064,13 +1093,21 @@ internal static class PracticeBranch
                 RelicReward rr => string.Equals(rr.Relic?.Id.Entry ?? rr.ClaimedRelic?.Id.Entry, step.RewardId, StringComparison.OrdinalIgnoreCase),
                 PotionReward pr => string.Equals(pr.Potion?.Id.Entry, step.RewardId, StringComparison.OrdinalIgnoreCase),
                 CardReward cr => cr.Cards.Any(c => string.Equals(c.Id.Entry, step.RewardId, StringComparison.OrdinalIgnoreCase)),
+                SpecialCardReward sr => SpecialCardRewardCardField?.GetValue(sr) is CardModel sc &&
+                    string.Equals(sc.Id.Entry, step.RewardId, StringComparison.OrdinalIgnoreCase),
                 _ => false
             }).ToList();
         }
         if (!string.IsNullOrEmpty(step.SubLabel))
         {
-            candidates = candidates.Where(r => r is CardReward cr &&
-                cr.Cards.Any(c => string.Equals(c.Id.Entry, step.SubLabel, StringComparison.OrdinalIgnoreCase))).ToList();
+            candidates = candidates.Where(r => r switch
+            {
+                CardReward cr => cr.Cards.Any(c => string.Equals(c.Id.Entry, step.SubLabel, StringComparison.OrdinalIgnoreCase)),
+                SpecialCardReward sr => SpecialCardRewardCardField?.GetValue(sr) is CardModel sc &&
+                    string.Equals(sc.Id.Entry, step.SubLabel, StringComparison.OrdinalIgnoreCase) &&
+                    sc.CurrentUpgradeLevel == step.SubUpgrade,
+                _ => false
+            }).ToList();
         }
 
         // Only succeed if a unique match remains (or OpenCardReward without card discriminator).

@@ -140,6 +140,14 @@ public static class RoomCheckpointReplay
 
         public void OnRunSetUp(RunContext ctx)
         {
+            foreach (var relic in ctx.LocalPlayer.Relics)
+            {
+                // LavaRock.HasTriggered is persisted in .save, but its setter in STS2 v0.115.0
+                // does not restore RelicStatus.Disabled after deserialization.
+                if (relic is MegaCrit.Sts2.Core.Models.Relics.LavaRock { HasTriggered: true } &&
+                    relic.Status == RelicStatus.Normal)
+                    relic.Status = RelicStatus.Disabled;
+            }
             foreach (var slot in Disabled)
             {
                 var relic = ctx.LocalPlayer.Relics[slot.pos];
