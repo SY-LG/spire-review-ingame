@@ -2,7 +2,7 @@
 
 **按自己的思路打完一局，再用 AI 复盘。** 尖塔复盘是《杀戮尖塔 2》的游戏内 Mod，让你保留自己探索、判断和做决定的乐趣，同时在打完后学习 AI 怎么处理同样的局面。
 
-**开发测试版 `v0.14.3-dev`** · Windows x64 · 游戏 `v0.115.0` · SpireAdvisor `1.9.0`
+**开发测试版 `v0.14.4-dev`** · Windows x64 · 游戏 `v0.115.0` · SpireAdvisor `1.9.0`
 
 这里是 `dev` 分支。测试本版请按[构建说明](BUILDING.md)从源码生成安装包。日常使用推荐[最新正式版](https://github.com/hjhxe/spire-review-ingame/releases/latest)。[查看更新记录](CHANGELOG.md)
 
@@ -30,7 +30,7 @@
 可以把下面一段复制给能操作电脑的 AI 助手。
 
 ```text
-请在我的 Windows 电脑上安装尖塔复盘 v0.14.3-dev 开发测试版。先确认游戏 v0.115.0、官方 SpireAdvisor 1.9.0、SpireNet v2.2 模型和 Python 环境符合下方要求。优先使用本机的 SpireReview-InGame-v0.14.3-dev.zip，核对包内 Mod 清单的版本号。没有安装包时，按本版 BUILDING.md 从对应源码构建。完全退出游戏后解压，运行 Install-InGame-Review.cmd。最后从 Steam 启动游戏，在主菜单按 F4 验证能否打开复盘。
+请在我的 Windows 电脑上安装尖塔复盘 v0.14.4-dev 开发测试版。先确认游戏 v0.115.0、官方 SpireAdvisor 1.9.0、SpireNet v2.2 模型和 Python 环境符合下方要求。优先使用本机的 SpireReview-InGame-v0.14.4-dev.zip，核对包内 Mod 清单的版本号。没有安装包时，按本版 BUILDING.md 从对应源码构建。完全退出游戏后解压，运行 Install-InGame-Review.cmd。最后从 Steam 启动游戏，在主菜单按 F4 验证能否打开复盘。
 ```
 
 ### 手动安装
@@ -38,7 +38,7 @@
 1. 安装 [SpireAdvisor 1.9.0](https://github.com/YuuLuo/spire-advisor/releases/tag/v1.9.0)，将 `SpireAdvisor` 文件夹放入游戏的 `mods` 目录。在游戏设置里启用 Mod 和 SpireAdvisor。
 2. 下载 [SpireNet v2.2 模型](https://github.com/YuuLuo/spirenet/releases/tag/v2.2)，将解压出的 `.pt` 文件放入 `%LOCALAPPDATA%\SpireAdvisor\models`。可以在 SpireAdvisor 的界面点击「打开模型目录」。
 3. 安装 Python 3.11 或更新版本，在同一环境中安装 `numpy` 和 `torch`。电脑上有多个 Python 时，可以用环境变量 `SPIRE_REVIEW_PYTHON` 指定要使用的 `python.exe`。
-4. 按[构建说明](BUILDING.md)生成 `SpireReview-InGame-v0.14.3-dev.zip`。完全退出游戏，解压后双击 `Install-InGame-Review.cmd`。安装器会从 Steam 查找游戏，也可以用环境变量 `SPIRE_REVIEW_GAME` 指定游戏目录。
+4. 按[构建说明](BUILDING.md)生成 `SpireReview-InGame-v0.14.4-dev.zip`。完全退出游戏，解压后双击 `Install-InGame-Review.cmd`。安装器会从 Steam 查找游戏，也可以用环境变量 `SPIRE_REVIEW_GAME` 指定游戏目录。
 
 更新开发版时请用新源码重新构建并安装。[一键更新](https://github.com/hjhxe/spire-review-ingame/blob/main/README.md#安装与更新)会安装最新正式版。
 

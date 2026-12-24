@@ -3,7 +3,7 @@
   "name": "尖塔复盘",
   "author": "SpireReview",
   "description": "在游戏内用一张曲线查看对局操作、战后血量和备选胜率。使用本地 SpireAdvisor 的录制。",
-  "version": "0.14.3-dev",
+  "version": "0.14.4-dev",
   "has_pck": false,
   "has_dll": true,
   "dependencies": [
